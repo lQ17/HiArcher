@@ -1,0 +1,91 @@
+.container {
+  padding: 24rpx;
+}
+
+.summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  padding: 32rpx 20rpx;
+}
+
+.summary-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.summary-val {
+  font-size: 52rpx;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.summary-label {
+  font-size: 24rpx;
+  margin-top: 6rpx;
+}
+
+.divider {
+  width: 2rpx;
+  height: 64rpx;
+  background-color: rgba(148, 163, 184, 0.2);
+}
+
+.empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 120rpx 40rpx;
+  text-align: center;
+}
+
+.empty-title {
+  font-size: 32rpx;
+  color: #cbd5e1;
+  margin-bottom: 12rpx;
+}
+
+.empty-sub {
+  font-size: 24rpx;
+}
+
+.record-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20rpx;
+}
+
+.record-time {
+  font-size: 26rpx;
+  color: #cbd5e1;
+  font-weight: 500;
+}
+
+.record-del {
+  font-size: 24rpx;
+  color: #f87171;
+  padding: 4rpx 12rpx;
+}
+
+.record-metrics {
+  display: flex;
+  justify-content: space-between;
+}
+
+.metric {
+  display: flex;
+  flex-direction: column;
+}
+
+.metric-val {
+  font-size: 40rpx;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.metric-unit {
+  font-size: 22rpx;
+  margin-top: 4rpx;
+}

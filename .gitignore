@@ -1,0 +1,9 @@
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/
+
+# 微信小程序 / Node
+miniprogram/node_modules/
+miniprogram/miniprogram_npm/
+.DS_Store
+Thumbs.db
