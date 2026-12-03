@@ -79,6 +79,12 @@ public:
         playSequence(seq, 3);
     }
 
+    // 低电量提醒：三连短鸣
+    void playLowBattery() {
+        const ToneStep seq[] = {{1800, 60}, {0, 60}, {1800, 60}, {0, 60}};
+        playSequence(seq, 4);
+    }
+
 private:
     void setIdleOutput() {
         if (pwmAttached_) {

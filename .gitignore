@@ -2,8 +2,16 @@
 firmware/.pio/
 firmware/.vscode/
 
-# 微信小程序 / Node
-miniprogram/node_modules/
-miniprogram/miniprogram_npm/
+# Android / Gradle
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+*.apk
+*.ap_
+*.aab
+
+# OS
 .DS_Store
 Thumbs.db

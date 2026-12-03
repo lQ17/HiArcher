@@ -1,0 +1,216 @@
+{
+  "version": 9,
+  "board": {
+    "type": "perfboard",
+    "cols": 24,
+    "rows": 30
+  },
+  "pads": [
+    { "at": [0, 0], "note": "M3" },
+    { "at": [23, 0], "note": "M3" },
+    { "at": [0, 29], "note": "M3" },
+    { "at": [23, 29], "note": "M3" }
+  ],
+  "wires": [
+    { "from": [4, 17], "to": [3, 19], "via": [[3, 17]], "color": "#f97316" },
+    { "from": [5, 17], "to": [6, 19], "via": [[6, 17]], "color": "#64748b" },
+    { "from": [2, 19], "to": [0, 19], "color": "#ea580c" },
+    { "from": [0, 18], "to": [6, 15], "via": [[0, 16], [6, 16]], "color": "#fb923c" },
+    { "from": [0, 18], "to": [11, 0], "via": [[1, 18], [1, 0]], "color": "#fb923c", "side": "bottom" },
+    { "from": [14, 0], "to": [19, 0], "color": "#a855f7" },
+    { "from": [19, 0], "to": [19, 1], "color": "#a855f7" },
+    { "from": [6, 11], "to": [6, 8], "color": "#ef4444" },
+    { "from": [9, 20], "to": [16, 20], "via": [[9, 19], [16, 19]], "color": "#ef4444" },
+    { "from": [7, 19], "to": [2, 15], "via": [[7, 18], [2, 18]], "color": "#2563eb" },
+    { "from": [2, 15], "to": [2, 11], "via": [[0, 15], [0, 11]], "color": "#2563eb" },
+    { "from": [2, 11], "to": [5, 8], "via": [[2, 8]], "color": "#2563eb" },
+    { "from": [9, 1], "to": [9, 10], "via": [[9, 0], [7, 0], [7, 12], [9, 12]], "color": "#2563eb", "side": "bottom" },
+    { "from": [7, 19], "to": [9, 21], "via": [[8, 19], [8, 21]], "color": "#2563eb" },
+    { "from": [9, 21], "to": [16, 22], "via": [[8, 21], [8, 28], [15, 28], [15, 22]], "color": "#2563eb" },
+    { "from": [6, 8], "to": [8, 10], "via": [[6, 10]], "color": "#ef4444" },
+    { "from": [8, 10], "to": [9, 14], "via": [[8, 14]], "color": "#ef4444", "side": "bottom" },
+    { "from": [9, 14], "to": [9, 20], "via": [[7, 14], [7, 18], [9, 18]], "color": "#ef4444", "side": "bottom" },
+    { "from": [5, 8], "to": [9, 1], "via": [[5, 0], [9, 0]], "color": "#2563eb" },
+    { "from": [9, 10], "to": [9, 13], "color": "#2563eb" },
+    { "from": [16, 22], "to": [23, 26], "via": [[15, 22], [15, 28], [23, 28]], "color": "#2563eb" },
+    { "from": [18, 10], "to": [9, 16], "via": [[18, 12], [8, 12], [8, 16]], "color": "#22c55e" },
+    { "from": [9, 16], "to": [9, 23], "via": [[8, 16], [8, 23]], "color": "#22c55e", "side": "bottom" },
+    { "from": [21, 10], "to": [9, 15], "via": [[21, 11], [7, 11], [7, 15]], "color": "#eab308" },
+    { "from": [12, 10], "to": [20, 24], "via": [[12, 12], [20, 12]], "color": "#8b5cf6", "side": "bottom" },
+    { "from": [9, 15], "to": [9, 22], "via": [[7, 15], [7, 17], [8, 17], [8, 22]], "color": "#eab308", "side": "bottom" },
+    { "from": [23, 21], "to": [22, 0], "via": [[22, 21], [22, 18], [23, 18], [23, 1]], "color": "#2563eb", "side": "bottom" },
+    { "from": [16, 10], "to": [16, 21], "via": [[16, 12], [22, 12], [22, 19], [15, 19], [15, 21]], "color": "#ec4899" },
+    { "from": [9, 13], "to": [23, 21], "via": [[9, 12], [22, 12], [22, 21]], "color": "#2563eb", "side": "bottom" },
+    { "from": [17, 10], "to": [23, 20], "via": [[17, 11], [23, 11], [23, 18], [22, 18], [22, 20]], "color": "#06b6d4" }
+  ],
+  "placedIcs": [
+    {
+      "instanceId": "d78893ea-96fd-4d3a-9e52-dc775443eb64",
+      "ref": "U1",
+      "name": "ESP32 DevKit V1 (30-pin)",
+      "widthPin": 15,
+      "heightPin": 10,
+      "rotation": 90,
+      "pinDescription": {
+        "1": "EN", "2": "VP", "3": "VN", "4": "D34", "5": "D35",
+        "6": "D32", "7": "D33", "8": "D25", "9": "D26", "10": "D27",
+        "11": "D14", "12": "D12", "13": "D13", "14": "GND", "15": "VIN",
+        "16": "3V3", "17": "GND", "18": "D15", "19": "D2", "20": "D4",
+        "21": "RX2", "22": "TX2", "23": "D5", "24": "D18", "25": "D19",
+        "26": "D21", "27": "RX0", "28": "TX0", "29": "D22", "30": "D23"
+      },
+      "at": [8, 1],
+      "category": "modules.dev-boards"
+    }
+  ],
+  "placedStandardComponents": [
+    {
+      "instanceId": "d56755b8-e452-46cd-8ab7-9bcce152ac5c",
+      "ref": "R1",
+      "definitionId": "resistor",
+      "from": [11, 0],
+      "to": [14, 0],
+      "value": "100k"
+    },
+    {
+      "instanceId": "3827dad5-5468-4292-b3e3-b52e97d8aec5",
+      "ref": "R2",
+      "definitionId": "resistor",
+      "from": [19, 0],
+      "to": [22, 0],
+      "value": "100k"
+    },
+    {
+      "instanceId": "7d8a78bd-4918-4a03-a7d5-4c832d500b10",
+      "ref": "C1",
+      "definitionId": "electrolytic-capacitor-8mm",
+      "from": [5, 8],
+      "to": [6, 8],
+      "value": "470u"
+    }
+  ],
+  "placedAdvancedComponents": [
+    {
+      "instanceId": "20eebd9c-aee9-4145-8f88-d06f25db9780",
+      "ref": "REG1",
+      "definitionId": "custom",
+      "at": [2, 11],
+      "rotation": 0,
+      "rows": 1,
+      "cols": 1,
+      "custom": {
+        "name": "S08 3.3V Buck-Boost",
+        "refPrefix": "REG",
+        "cols": 5,
+        "rows": 5,
+        "pins": [
+          { "at": [0, 0], "label": "OUT-" },
+          { "at": [4, 0], "label": "OUT+" },
+          { "at": [0, 4], "label": "IN-" },
+          { "at": [4, 4], "label": "IN+" }
+        ],
+        "color": "#065f46"
+      }
+    },
+    {
+      "instanceId": "068e23b8-07ab-4f51-8945-e0aa575d7423",
+      "ref": "CHG1",
+      "definitionId": "tp4056-module",
+      "at": [2, 28],
+      "rotation": 270,
+      "rows": 1,
+      "cols": 1
+    },
+    {
+      "instanceId": "9f6d563b-c799-495d-98b1-e7c2b2449029",
+      "ref": "SW1",
+      "definitionId": "slide-switch",
+      "at": [0, 18],
+      "rotation": 90,
+      "rows": 1,
+      "cols": 1
+    },
+    {
+      "instanceId": "c3f61876-5d05-4a80-807e-acbbc0baf24d",
+      "ref": "SW2",
+      "definitionId": "slide-switch",
+      "at": [23, 19],
+      "rotation": 90,
+      "rows": 1,
+      "cols": 1
+    },
+    {
+      "instanceId": "9587c01a-dcb4-49d2-83f3-07052261fc9d",
+      "ref": "IMU1",
+      "definitionId": "mpu6050-gy521",
+      "at": [9, 20],
+      "rotation": 90,
+      "rows": 1,
+      "cols": 1
+    },
+    {
+      "instanceId": "479e2656-cf87-4a2a-88ca-28a09d4f11ca",
+      "ref": "BZ1",
+      "definitionId": "custom",
+      "at": [16, 20],
+      "rotation": 0,
+      "rows": 1,
+      "cols": 1,
+      "custom": {
+        "name": "Passive Buzzer Module",
+        "refPrefix": "BZ",
+        "cols": 4,
+        "rows": 8,
+        "pins": [
+          { "at": [0, 0], "label": "VCC" },
+          { "at": [0, 1], "label": "IO" },
+          { "at": [0, 2], "label": "GND" }
+        ],
+        "color": "#1e3a8a"
+      }
+    },
+    {
+      "instanceId": "bd69ebd6-f2d8-4c21-bb39-35ca8433b678",
+      "ref": "KEY1",
+      "definitionId": "tactile-6x6",
+      "at": [20, 24],
+      "rotation": 0,
+      "rows": 1,
+      "cols": 1
+    },
+    {
+      "instanceId": "6072bf62-c488-4a99-8ec7-d689adb39502",
+      "ref": "BAT1",
+      "definitionId": "header-pins",
+      "at": [4, 17],
+      "rotation": 0,
+      "rows": 1,
+      "cols": 2,
+      "pinDescription": { "1": "BAT+", "2": "BAT-" }
+    },
+    {
+      "instanceId": "45d93a25-5e9b-44f6-8be8-924b0e705b0b",
+      "ref": "OLED1",
+      "definitionId": "custom",
+      "at": [9, 13],
+      "rotation": 0,
+      "rows": 1,
+      "cols": 1,
+      "custom": {
+        "name": "0.91\" OLED 128x32",
+        "refPrefix": "OLED",
+        "cols": 13,
+        "rows": 5,
+        "pins": [
+          { "at": [0, 0], "label": "GND" },
+          { "at": [0, 1], "label": "VCC" },
+          { "at": [0, 2], "label": "SCL" },
+          { "at": [0, 3], "label": "SDA" }
+        ],
+        "color": "#0f172a"
+      }
+    }
+  ],
+  "customIcs": [],
+  "description": "# HiArcher 弓身智能射箭统计器 (7×9cm 洞洞板版)\n\n专为安装在反曲弓/美猎弓/复合弓预留螺丝孔支架上的便携射箭统计器设计，采用 **7×9 cm (24×30 孔) FR-4 双面玻纤洞洞板**，实现 **100% 单层平铺 + 左强电右弱电分区隔离**。"
+}

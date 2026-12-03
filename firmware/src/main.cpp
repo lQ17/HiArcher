@@ -13,23 +13,33 @@ constexpr uint8_t PIN_I2C_SDA = 21;
 constexpr uint8_t PIN_I2C_SCL = 22;
 constexpr uint8_t PIN_BTN     = 4;   // 外接微动按键 (GPIO 4 <-> GND)
 constexpr uint8_t PIN_BOOT    = 0;   // 板载 BOOT 键备用
-constexpr uint8_t PIN_BUZZER  = 18;  // 无源蜂鸣器 PWM 信号脚
+constexpr uint8_t PIN_BUZZER  = 18;  // 无源蜂鸣器 PWM 信号脚（低电平触发）
 constexpr uint8_t PIN_MUTE_SW = 19;  // 三引脚拨动开关中间脚（接 GND 侧 = 物理静音）
+constexpr uint8_t PIN_BAT_ADC = 34;  // 锂电池分压采样脚 (100kΩ + 100kΩ，位于总开关后端)
 
 constexpr uint8_t OLED_WIDTH  = 128;
 constexpr uint8_t OLED_HEIGHT = 32;
 constexpr uint8_t OLED_ADDR   = 0x3C;
 
-// ===================== 射箭检测默认参数 =====================
+// ===================== 射箭检测与省电参数 =====================
 constexpr float    DEFAULT_THRESHOLD_G  = 2.5f;
 constexpr float    MIN_THRESHOLD_G      = 1.0f;
 constexpr float    MAX_THRESHOLD_G      = 15.0f;
-constexpr uint8_t  DEFAULT_GROUP_TARGET = 6;     // 默认每组 6 箭满组提醒（0 = 关闭）
+constexpr uint8_t  DEFAULT_GROUP_TARGET = 6;       // 默认每组 6 箭满组提醒（0 = 关闭）
 constexpr uint8_t  MAX_GROUP_TARGET     = 30;
 constexpr uint32_t SHOT_COOLDOWN_MS     = 1500;
 constexpr uint32_t PEAK_CAPTURE_MS      = 120;
 constexpr uint32_t DISPLAY_INTERVAL_MS  = 100;
+constexpr uint32_t SCREEN_TIMEOUT_MS    = 180000;  // 3 分钟无操作自动息屏省电
 constexpr float    GRAVITY_MS2          = 9.80665f;
+
+// ===================== 电池电量采样参数 =====================
+constexpr float    BAT_DIVIDER_RATIO    = 2.0f;    // 两颗等值电阻 (100kΩ + 100kΩ)
+constexpr float    BAT_VALID_MIN_V      = 2.60f;   // 低于此值视为未接电池分压（USB 调试）
+constexpr float    BAT_VALID_MAX_V      = 4.45f;
+constexpr int8_t   BAT_LOW_WARN_PCT     = 15;
+constexpr uint32_t BAT_SAMPLE_MS        = 5000;
+constexpr uint32_t BAT_WARN_INTERVAL_MS = 300000;  // 低电提醒最小间隔 5 分钟
 
 // ===================== 按键与开关时序 =====================
 constexpr uint32_t BTN_DEBOUNCE_MS     = 25;
@@ -69,12 +79,20 @@ float baselineG             = 1.0f;
 float currentImpactG        = 0.0f;
 float currentPeakCandidateG = 0.0f;
 
-uint32_t lastShotMs    = 0;
-bool     capturingPeak = false;
-uint32_t lastDisplayMs = 0;
+uint32_t lastShotMs     = 0;
+bool     capturingPeak  = false;
+uint32_t lastDisplayMs  = 0;
+uint32_t lastActivityMs = 0;
+bool     screenSleeping = false;
 
 char     toastText[24] = "";
 uint32_t toastUntilMs  = 0;
+
+// 电池状态
+float    batteryVolts     = 0.0f;
+int8_t   batteryPct       = -1;  // -1 表示未检测到电池分压（USB 供电）
+uint32_t lastBatSampleMs  = 0;
+uint32_t lastLowBatWarnMs = 0;
 
 // 微动按键状态机
 bool     btnRawLast       = false;
@@ -96,6 +114,89 @@ bool isEffectiveMuted() {
 
 void applyMuteState() {
     buzzer.setMuted(isEffectiveMuted());
+}
+
+void wakeScreen(uint32_t now) {
+    lastActivityMs = now;
+    if (screenSleeping && oledReady) {
+        display.ssd1306_command(SSD1306_DISPLAYON);
+        screenSleeping = false;
+        Serial.println(F("[PWR] 屏幕已唤醒"));
+    }
+}
+
+void checkScreenSleep(uint32_t now) {
+    if (!oledReady || screenSleeping) return;
+    if (now - lastActivityMs >= SCREEN_TIMEOUT_MS) {
+        display.ssd1306_command(SSD1306_DISPLAYOFF);
+        screenSleeping = true;
+        Serial.println(F("[PWR] 3 分钟无操作，OLED 自动息屏省电"));
+    }
+}
+
+// ===================== 锂电池电量估算（3.7V 聚合物非线性查表） =====================
+int8_t voltageToPercent(float v) {
+    struct Point { float v; int8_t pct; };
+    static constexpr Point curve[] = {
+        {4.18f, 100},
+        {4.05f, 85},
+        {3.90f, 65},
+        {3.78f, 45},
+        {3.70f, 25},
+        {3.55f, 10},
+        {3.30f, 0}
+    };
+    if (v >= curve[0].v) return 100;
+    constexpr size_t n = sizeof(curve) / sizeof(curve[0]);
+    if (v <= curve[n - 1].v) return 0;
+    for (size_t i = 0; i < n - 1; i++) {
+        if (v <= curve[i].v && v >= curve[i + 1].v) {
+            float ratio = (v - curve[i + 1].v) / (curve[i].v - curve[i + 1].v);
+            return static_cast<int8_t>(curve[i + 1].pct + ratio * (curve[i].pct - curve[i + 1].pct) + 0.5f);
+        }
+    }
+    return 0;
+}
+
+void sampleBattery(uint32_t now, bool initial = false) {
+    uint32_t sumMv = 0;
+    constexpr int samples = 16;
+    for (int i = 0; i < samples; i++) {
+        sumMv += analogReadMilliVolts(PIN_BAT_ADC);
+    }
+    float measuredV = (sumMv / static_cast<float>(samples)) / 1000.0f * BAT_DIVIDER_RATIO;
+
+    if (measuredV < BAT_VALID_MIN_V || measuredV > BAT_VALID_MAX_V) {
+        batteryVolts = 0.0f;
+        batteryPct = -1;
+        return;
+    }
+
+    if (initial || batteryVolts <= 0.1f) {
+        batteryVolts = measuredV;
+    } else {
+        batteryVolts = batteryVolts * 0.8f + measuredV * 0.2f;
+    }
+
+    int8_t newPct = voltageToPercent(batteryVolts);
+    bool changed = (newPct != batteryPct);
+    batteryPct = newPct;
+
+    if (batteryPct <= BAT_LOW_WARN_PCT) {
+        if (lastLowBatWarnMs == 0 || (now - lastLowBatWarnMs >= BAT_WARN_INTERVAL_MS)) {
+            lastLowBatWarnMs = now;
+            buzzer.playLowBattery();
+            Serial.printf("[BAT] 低电量提醒: %.2fV (%d%%)\n", batteryVolts, batteryPct);
+        }
+    }
+
+    if (changed && !initial) {
+        bleService.publishStatus(
+            stats.totalArrows, stats.groupIndex, stats.groupArrows,
+            stats.lastPeakG, stats.thresholdG, stats.groupTarget,
+            isEffectiveMuted(), batteryPct
+        );
+    }
 }
 
 // ===================== NVS 掉电保存 =====================
@@ -141,7 +242,8 @@ void syncBleStatus() {
         stats.lastPeakG,
         stats.thresholdG,
         stats.groupTarget,
-        isEffectiveMuted()
+        isEffectiveMuted(),
+        batteryPct
     );
 }
 
@@ -153,7 +255,7 @@ void showToast(const char* msg) {
 }
 
 void drawSimpleMessage(const char* line1, const char* line2 = nullptr) {
-    if (!oledReady) return;
+    if (!oledReady || screenSleeping) return;
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
     if (line2 == nullptr) {
@@ -171,7 +273,7 @@ void drawSimpleMessage(const char* line1, const char* line2 = nullptr) {
 }
 
 void updateDisplay(bool inCooldown) {
-    if (!oledReady) return;
+    if (!oledReady || screenSleeping) return;
 
     if (millis() < toastUntilMs) {
         drawSimpleMessage(toastText);
@@ -222,6 +324,13 @@ void updateDisplay(bool inCooldown) {
         display.setTextColor(SSD1306_BLACK);
         display.setCursor(115, 1);
         display.print(F("BT"));
+        display.setTextColor(SSD1306_WHITE);
+    }
+
+    // 右中栏电池电量百分比（接入电池分压后自动显示）
+    if (batteryPct >= 0) {
+        display.setCursor(100, 12);
+        display.printf("%3d%%", batteryPct);
     }
 
     // 右下角静音标识 "M"
@@ -317,8 +426,9 @@ void updateSoftMute(bool mute) {
 }
 
 // ===================== BLE 指令与连接事件 =====================
-void handleBleEvents() {
+void handleBleEvents(uint32_t now) {
     if (bleService.popJustConnected()) {
+        wakeScreen(now);
         buzzer.playBleConnect();
         updateDisplay(false);
     }
@@ -326,6 +436,7 @@ void handleBleEvents() {
     String cmd;
     if (!bleService.popCommand(cmd)) return;
 
+    wakeScreen(now);
     Serial.printf("[BLE] 收到指令: %s\n", cmd.c_str());
     String upper = cmd;
     upper.toUpperCase();
@@ -356,12 +467,13 @@ void handleMuteSwitch(uint32_t now) {
     }
     if (now - hwMutedChangeMs >= SW_DEBOUNCE_MS && hwMuted != hwMutedRawLast) {
         hwMuted = hwMutedRawLast;
+        wakeScreen(now);
         applyMuteState();
         syncBleStatus();
         showToast(isEffectiveMuted() ? "MUTE ON" : "SOUND ON");
         Serial.printf("[SW] 物理静音开关切换: %s\n", hwMuted ? "静音" : "发声");
         if (!isEffectiveMuted()) {
-            buzzer.playShot(); // 取消静音时轻响一声确认
+            buzzer.playShot();
         }
         updateDisplay(false);
     }
@@ -379,6 +491,14 @@ void handleButton(uint32_t now) {
         if (btnStableState != btnRawLast) {
             btnStableState = btnRawLast;
             if (btnStableState) {
+                // 息屏状态下首次按下仅唤醒屏幕，不误触发切视图
+                if (screenSleeping) {
+                    wakeScreen(now);
+                    updateDisplay(false);
+                    btnLongHandled = true; // 忽略本次松开产生的点击
+                    return;
+                }
+                wakeScreen(now);
                 btnPressStartMs = now;
                 btnLongHandled = false;
             } else if (!btnLongHandled) {
@@ -439,11 +559,14 @@ void calibrateBaseline() {
 void setup() {
     Serial.begin(115200);
     delay(300);
-    Serial.println(F("\n=== HiArcher 射箭统计器 v0.4 (无源蜂鸣器+物理静音+满组提醒) ==="));
+    Serial.println(F("\n=== HiArcher 射箭统计器 v0.5 (电量检测+自动息屏+低电平蜂鸣器) ==="));
 
     pinMode(PIN_BTN, INPUT_PULLUP);
     pinMode(PIN_BOOT, INPUT_PULLUP);
     pinMode(PIN_MUTE_SW, INPUT_PULLUP);
+
+    analogReadResolution(12);
+    analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
 
     hwMuted = (digitalRead(PIN_MUTE_SW) == LOW);
     hwMutedRawLast = hwMuted;
@@ -454,10 +577,17 @@ void setup() {
     scanI2C();
     loadStats();
 
-    buzzer.begin(PIN_BUZZER);
+    buzzer.begin(PIN_BUZZER, true); // 3 脚低电平触发无源蜂鸣器
     applyMuteState();
     Serial.printf("[OK] 无源蜂鸣器已就绪 (GPIO %u, 当前状态: %s)\n",
                   PIN_BUZZER, isEffectiveMuted() ? "静音" : "发声");
+
+    sampleBattery(millis(), true);
+    if (batteryPct >= 0) {
+        Serial.printf("[BAT] 锂电池已接入: %.2fV (%d%%)\n", batteryVolts, batteryPct);
+    } else {
+        Serial.println(F("[BAT] 未检测到电池分压电路（当前为 USB 供电模式）"));
+    }
 
     if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
         oledReady = true;
@@ -482,10 +612,11 @@ void setup() {
 
     bleService.begin();
     syncBleStatus();
+    lastActivityMs = millis();
 
     if (mpuReady) {
-        Serial.printf("[CFG] 阈值: %.1fG | 满组目标: %u箭 | 冷却: %lu ms\n",
-                      stats.thresholdG, stats.groupTarget, SHOT_COOLDOWN_MS);
+        Serial.printf("[CFG] 阈值: %.1fG | 满组目标: %u箭 | 息屏: %lu秒\n",
+                      stats.thresholdG, stats.groupTarget, SCREEN_TIMEOUT_MS / 1000);
         updateDisplay(false);
     }
 }
@@ -495,16 +626,23 @@ void loop() {
 
     buzzer.update(now);
 
+    if (now - lastBatSampleMs >= BAT_SAMPLE_MS) {
+        lastBatSampleMs = now;
+        sampleBattery(now, false);
+    }
+
     if (Serial.available()) {
         char c = Serial.read();
+        wakeScreen(now);
         if (c == 'r' || c == 'R') resetAllStats();
         else if (c == 'n' || c == 'N') startNextGroup();
         else if (c == 'v' || c == 'V') toggleView();
     }
 
-    handleBleEvents();
+    handleBleEvents(now);
     handleMuteSwitch(now);
     handleButton(now);
+    checkScreenSleep(now);
 
     if (!mpuReady) {
         delay(20);
@@ -524,6 +662,7 @@ void loop() {
     bool inCooldown = (lastShotMs != 0) && (now - lastShotMs < SHOT_COOLDOWN_MS);
 
     if (!inCooldown && currentImpactG >= stats.thresholdG) {
+        wakeScreen(now);
         stats.groupArrows++;
         stats.totalArrows++;
         lastShotMs = now;
@@ -535,7 +674,6 @@ void loop() {
         saveStats();
         syncBleStatus();
 
-        // 满组最后一箭播放上升双音，其余单短鸣
         if (stats.groupTarget > 0 && stats.groupArrows == stats.groupTarget) {
             buzzer.playGroupFull();
             Serial.printf("[SHOT] 第%lu组已满(%lu/%u箭)! 总计:%lu | 瞬时: %.2fG\n",

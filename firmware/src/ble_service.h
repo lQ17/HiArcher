@@ -25,7 +25,7 @@ public:
             BLE_STATUS_UUID,
             NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
         );
-        pStatusChar_->setValue("0,1,0,0.0,2.5,6,0");
+        pStatusChar_->setValue("0,1,0,0.0,2.5,6,0,-1");
 
         pCmdChar_ = pService->createCharacteristic(
             BLE_CMD_UUID,
@@ -57,14 +57,14 @@ public:
 
     void publishStatus(uint32_t total, uint32_t groupIdx, uint32_t groupArrows,
                        float lastPeakG, float thresholdG,
-                       uint8_t groupTarget, bool muted) {
+                       uint8_t groupTarget, bool muted, int8_t batteryPct) {
         if (!pStatusChar_) return;
-        // 紧凑格式 "t,g,ga,pk,th,gt,m"
-        char payload[40];
+        // 紧凑格式 "t,g,ga,pk,th,gt,m,b" (b=-1 表示 USB 供电未接电池分压)
+        char payload[48];
         snprintf(payload, sizeof(payload),
-                 "%lu,%lu,%lu,%.1f,%.1f,%u,%u",
+                 "%lu,%lu,%lu,%.1f,%.1f,%u,%u,%d",
                  total, groupIdx, groupArrows, lastPeakG, thresholdG,
-                 groupTarget, muted ? 1 : 0);
+                 groupTarget, muted ? 1 : 0, batteryPct);
         pStatusChar_->setValue(payload);
         if (connected_) {
             pStatusChar_->notify();
