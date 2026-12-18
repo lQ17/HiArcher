@@ -65,6 +65,8 @@ d:\HiArcher\
 │       ├── main.cpp
 │       ├── ble_service.h
 │       └── buzzer.h
+├── tools\                  # 离线数据分析与算法评测脚本
+│   └── analyze_samples.py  # 200Hz 六轴样本解析与固件 v0.7 1:1 离线流式回放评测
 └── android\                # 安卓原生应用（Kotlin + Jetpack Compose，纯命令行 Gradle 构建）
     ├── gradlew.bat / build.gradle.kts / settings.gradle.kts
     └── app\src\main\java\com\hiarcher\app\
@@ -80,8 +82,9 @@ d:\HiArcher\
 1. **±16G 量程与全向检测**：弓身撒放瞬时冲击大，MPU6050 必须设为 `±16G`；采用三轴合成加速度减静态基线 `|sqrt(ax²+ay²+az²) - baselineG|`，不挑安装角度。
 2. **静止 0.1G 零偏消除**：实测该块 MPU6050 在 ±16G 下静止合加速度约 `0.92G~0.93G`。通过「开机 0.5s 采样校准 + 非触发状态缓慢滑动平均跟踪基线」彻底消除静止及换角度后的残差。
 3. **单按键四操作**：单击切视图（分组/总计）、双击开启下一组、三击触发六轴样本录制（需已连接蓝牙；录制中单击可取消）、长按 1.5s 全部清零。
-4. **NVS 掉电保存**：使用 ESP32 `Preferences`（命名空间 `"hiarcher"`）持久化 `total`、`grpIdx`、`grpCnt`、`thresh`、`grpTgt`、`mute`、`recCd`、`recDur`。
+4. **NVS 掉电保存**：使用 ESP32 `Preferences`（命名空间 `"hiarcher"`）持久化 `algoVer`、`total`、`grpIdx`、`grpCnt`、`thresh`、`grpTgt`、`mute`、`recCd`、`recDur`；v0.7 升级时自动将旧默认 `2.5G` 一次性迁移至 `6.0G`。
 5. **BLE 选型**：使用 `NimBLE-Arduino` 替代 Bluedroid 以大幅节省内存与功耗；MTU 协商至 `247` 支持 200Hz 六轴样本批量回传；协议见 `docs/ble-protocol.md`。
+6. **v0.7 200Hz 六轴高频余振识别算法**：基于 54 条真弓实测样本（30 正 + 24 负）标定，正常监测改为 `micros()` 固定 200Hz 节拍，结合主峰冲击（默认 `6.0G`）+ 主峰后 50~150ms 加速度/陀螺仪高频余振功率（`ring_pa ≥ 5.2`、`ring_pg ≥ 135`）+ 归一化防重摔底线（`ring_pa/peak_g ≥ 0.50`），100% 安装角度无关，离线流式回放 30/30 零漏报、0/24 零误报（完全拦截 10~15G 摔弓）。
 
 ---
 
@@ -95,4 +98,5 @@ d:\HiArcher\
 - [x] 阶段 5.8：电源方案定型（TP4056 + 1000mAh + 总开关 + S08 3.3V），固件 v0.5 新增 100kΩ×2 电量检测、低电提醒与 3 分钟自动息屏省电
 - [x] 阶段 5.9：搭建零 Android Studio 的纯命令行 Android 原生环境（JDK 17 + cmdline-tools + Gradle 8.7，总计 1.47GB 全在 D 盘），完成 Kotlin + Jetpack Compose 原生版 MVP 并通过 ADB 真机安装启动
 - [x] 阶段 5.10：固件 v0.6 + Android App 新增「200Hz 六轴样本采集」功能（按键三击 / App 触发、可调倒计时与录制时长、RAM 缓冲录完直传 BLE、现场打标正/负样本与备注、一键导出 CSV/ZIP）
-- [ ] 阶段 6：洞洞板焊接 + 接入锂电池供电测试 + 真弓实测采集样本并分析标定识别算法
+- [x] 阶段 5.11：基于 54 条真弓六轴样本完成特征分析与算法标定，固件升级至 v0.7（200Hz 六轴高频余振识别 + 防摔弓 + 旧阈值自动迁升 6.0G，离线流式回放双 100%，编译通过待烧录实测），归档 `tools/analyze_samples.py`
+- [ ] 阶段 6：烧录 v0.7 固件真弓复测 + 洞洞板焊接与最终固定装弓

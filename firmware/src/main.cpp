@@ -22,16 +22,27 @@ constexpr uint8_t OLED_HEIGHT = 64;
 constexpr uint8_t OLED_ADDR   = 0x3C;
 
 // ===================== 射箭检测与省电参数 =====================
-constexpr float    DEFAULT_THRESHOLD_G  = 2.5f;
-constexpr float    MIN_THRESHOLD_G      = 1.0f;
-constexpr float    MAX_THRESHOLD_G      = 15.0f;
-constexpr uint8_t  DEFAULT_GROUP_TARGET = 6;       // 默认每组 6 箭满组提醒（0 = 关闭）
-constexpr uint8_t  MAX_GROUP_TARGET     = 30;
-constexpr uint32_t SHOT_COOLDOWN_MS     = 1500;
-constexpr uint32_t PEAK_CAPTURE_MS      = 120;
-constexpr uint32_t DISPLAY_INTERVAL_MS  = 100;
-constexpr uint32_t SCREEN_TIMEOUT_MS    = 180000;  // 3 分钟无操作自动息屏省电
-constexpr float    GRAVITY_MS2          = 9.80665f;
+constexpr float    DEFAULT_THRESHOLD_G    = 6.0f;    // v0.7 推荐默认主峰阈值（短拉距 ~8G，日常干扰 <6G）
+constexpr float    MIN_THRESHOLD_G        = 1.0f;
+constexpr float    MAX_THRESHOLD_G        = 15.0f;
+constexpr uint8_t  ALGO_NVS_VERSION       = 2;       // NVS 算法版本（用于旧默认 2.5G 一次性迁移至 6.0G）
+constexpr uint8_t  DEFAULT_GROUP_TARGET   = 6;       // 默认每组 6 箭满组提醒（0 = 关闭）
+constexpr uint8_t  MAX_GROUP_TARGET       = 30;
+constexpr uint32_t SHOT_COOLDOWN_MS       = 1500;
+constexpr uint32_t DISPLAY_INTERVAL_MS    = 100;
+constexpr uint32_t SCREEN_TIMEOUT_MS      = 180000;  // 3 分钟无操作自动息屏省电
+constexpr float    GRAVITY_MS2            = 9.80665f;
+
+// 200Hz 六轴余振识别参数（主峰后 50~150ms 高频余振功率判据，100% 安装角度无关）
+constexpr uint8_t  DET_PEAK_SEARCH_FRAMES = 13;      // 触发后 65ms 内追踪窗口主峰
+constexpr uint8_t  DET_RING_START_OFFSET  = 10;      // 主峰后 +50ms 起始帧
+constexpr uint8_t  DET_RING_END_OFFSET    = 30;      // 主峰后 +150ms 结束帧（含端共 21 帧）
+constexpr uint8_t  DET_BUF_CAPACITY       = DET_PEAK_SEARCH_FRAMES + DET_RING_END_OFFSET + 3; // 46 帧 ≈ 552B
+constexpr float    DET_REF_THRESHOLD_G    = 6.0f;    // 余振门限基准阈值（TH < 6G 时温和缩放适配轻磅弓）
+constexpr float    DET_BASE_RING_PA       = 5.2f;    // 加速度高频余振功率门限 mean(imp * ||Δa||)
+constexpr float    DET_BASE_RING_PG       = 135.0f;  // 陀螺仪高频余振功率门限 mean(imp * ||Δω||)
+constexpr float    DET_MIN_PA_NORM        = 0.50f;   // 归一化防重摔底线 ring_pa / peak_g（不随 TH 缩放）
+constexpr float    DET_MIN_SCALE          = 0.45f;   // 轻磅弓放宽系数下限
 
 // ===================== 样本录制参数 (200Hz 六轴 RAM 缓冲) =====================
 constexpr uint16_t SAMPLE_RATE_HZ       = 200;
@@ -100,6 +111,11 @@ enum RecState : uint8_t {
     REC_UPLOADING
 };
 
+enum DetectState : uint8_t {
+    DET_IDLE = 0,
+    DET_CAPTURING
+};
+
 enum DisplayView : uint8_t {
     VIEW_GROUP = 0,
     VIEW_TOTAL = 1
@@ -119,10 +135,25 @@ DisplayView currentView = VIEW_GROUP;
 
 float baselineG             = 1.0f;
 float currentImpactG        = 0.0f;
-float currentPeakCandidateG = 0.0f;
+
+// 200Hz 六轴余振检测状态机（仅占 ~580 字节 RAM）
+DetectState detState          = DET_IDLE;
+uint32_t    detNextSampleUs   = 0;
+bool        detPrevValid      = false;
+float       detPrevAx         = 0.0f;
+float       detPrevAy         = 0.0f;
+float       detPrevAz         = 0.0f;
+float       detPrevGx         = 0.0f;
+float       detPrevGy         = 0.0f;
+float       detPrevGz         = 0.0f;
+float       detBufImp[DET_BUF_CAPACITY];
+float       detBufDa[DET_BUF_CAPACITY];
+float       detBufDg[DET_BUF_CAPACITY];
+uint8_t     detBufLen         = 0;
+uint8_t     detPeakIdx        = 0;
+float       detPeakG          = 0.0f;
 
 uint32_t lastShotMs     = 0;
-bool     capturingPeak  = false;
 uint32_t lastDisplayMs  = 0;
 uint32_t lastActivityMs = 0;
 bool     screenSleeping = false;
@@ -260,8 +291,11 @@ void sampleBattery(uint32_t now, bool initial = false) {
 }
 
 // ===================== NVS 掉电保存 =====================
+void saveStats();
+
 void loadStats() {
     prefs.begin("hiarcher", true);
+    uint8_t algoVer       = prefs.getUChar("algoVer", 1);
     stats.totalArrows     = prefs.getUInt("total", 0);
     stats.groupIndex      = prefs.getUInt("grpIdx", 1);
     stats.groupArrows     = prefs.getUInt("grpCnt", 0);
@@ -286,6 +320,17 @@ void loadStats() {
         stats.recDurationSec = DEFAULT_REC_DURATION;
     }
 
+    // 旧版固件一次性平滑迁移：旧默认阈值 (<5.0G) 自动升至 6.0G，之后尊重用户手动设定
+    if (algoVer < ALGO_NVS_VERSION) {
+        if (stats.thresholdG < 5.0f) {
+            float oldTh = stats.thresholdG;
+            stats.thresholdG = DEFAULT_THRESHOLD_G;
+            Serial.printf("[NVS] 算法升级 v%u->v%u: 旧阈值 %.1fG 自动迁移至 %.1fG\n",
+                          algoVer, ALGO_NVS_VERSION, oldTh, stats.thresholdG);
+        }
+        saveStats();
+    }
+
     Serial.printf("[NVS] 已恢复: 总计=%lu, 第%lu组=%lu箭, 阈值=%.1fG, 满组=%u, 软静音=%d, 录制=%us/%us\n",
                   stats.totalArrows, stats.groupIndex, stats.groupArrows,
                   stats.thresholdG, stats.groupTarget, stats.softMuted ? 1 : 0,
@@ -294,6 +339,7 @@ void loadStats() {
 
 void saveStats() {
     prefs.begin("hiarcher", false);
+    prefs.putUChar("algoVer", ALGO_NVS_VERSION);
     prefs.putUInt("total",   stats.totalArrows);
     prefs.putUInt("grpIdx",  stats.groupIndex);
     prefs.putUInt("grpCnt",  stats.groupArrows);
@@ -675,10 +721,20 @@ void startSampleRecording(uint8_t countdownSec, uint8_t durationSec) {
     }
 }
 
+void resetShotDetector() {
+    detState        = DET_IDLE;
+    detBufLen       = 0;
+    detPeakIdx      = 0;
+    detPeakG        = 0.0f;
+    detPrevValid    = false;
+    detNextSampleUs = micros();
+}
+
 void abortSampleRecording(uint8_t reason) {
     if (recState == REC_IDLE) return;
     Serial.printf("[REC] 录制中止 (reason=%u)\n", reason);
     recState = REC_IDLE;
+    resetShotDetector();
     if (bleService.isConnected()) {
         sendCtrlAborted(reason);
     }
@@ -773,6 +829,7 @@ void updateSampleRecorder(uint32_t now) {
             uint16_t peakMg = static_cast<uint16_t>(lroundf(recWindowPeakG * 1000.0f));
             sendCtrlUploadDone(recCapturedFrames, peakMg);
             recState = REC_IDLE;
+            resetShotDetector();
             showToast("UPLOAD OK");
             updateDisplay(false);
             Serial.printf("[REC] BLE 回传完成: 共 %u 帧\n", recCapturedFrames);
@@ -987,7 +1044,7 @@ void calibrateBaseline() {
 void setup() {
     Serial.begin(115200);
     delay(300);
-    Serial.println(F("\n=== HiArcher 射箭统计器 v0.6 (200Hz六轴样本录制+BLE批量回传) ==="));
+    Serial.println(F("\n=== HiArcher 射箭统计器 v0.7 (200Hz六轴余振防摔识别+样本录制) ==="));
 
     pinMode(PIN_BTN, INPUT_PULLUP);
     pinMode(PIN_BOOT, INPUT_PULLUP);
@@ -1043,9 +1100,164 @@ void setup() {
     lastActivityMs = millis();
 
     if (mpuReady) {
-        Serial.printf("[CFG] 阈值: %.1fG | 满组目标: %u箭 | 息屏: %lu秒\n",
+        resetShotDetector();
+        Serial.printf("[CFG] 阈值: %.1fG | 满组目标: %u箭 | 息屏: %lu秒 | 检测: 200Hz六轴余振\n",
                       stats.thresholdG, stats.groupTarget, SCREEN_TIMEOUT_MS / 1000);
         updateDisplay(false);
+    }
+}
+
+// ===================== 200Hz 六轴高频余振撒放识别 =====================
+void confirmShot(uint32_t now, float peakG, float ringPa, float ringPg, float paNorm) {
+    wakeScreen(now);
+    stats.groupArrows++;
+    stats.totalArrows++;
+    stats.lastPeakG = peakG;
+    lastShotMs = now;
+
+    saveStats();
+    syncBleStatus();
+
+    if (stats.groupTarget > 0 && stats.groupArrows == stats.groupTarget) {
+        buzzer.playGroupFull();
+        Serial.printf("[SHOT] 第%lu组已满(%lu/%u箭)! 总计:%lu | pk=%.2fG pa=%.2f pg=%.0f norm=%.2f\n",
+                      stats.groupIndex, stats.groupArrows, stats.groupTarget,
+                      stats.totalArrows, peakG, ringPa, ringPg, paNorm);
+    } else {
+        buzzer.playShot();
+        Serial.printf("[SHOT] 第%lu组第%lu箭 (总计:%lu) | pk=%.2fG pa=%.2f pg=%.0f norm=%.2f\n",
+                      stats.groupIndex, stats.groupArrows, stats.totalArrows,
+                      peakG, ringPa, ringPg, paNorm);
+    }
+
+    updateDisplay(true);
+    lastDisplayMs = now;
+}
+
+void stepShotDetector(uint32_t now) {
+    uint32_t nowUs = micros();
+    if (static_cast<int32_t>(nowUs - detNextSampleUs) < 0) {
+        return;
+    }
+    detNextSampleUs += SAMPLE_PERIOD_US;
+    // 若因 OLED 刷新等导致节拍滞后超过 2 帧，则追平避免连续背靠背采样失真
+    if (static_cast<int32_t>(nowUs - detNextSampleUs) > static_cast<int32_t>(SAMPLE_PERIOD_US * 2)) {
+        detNextSampleUs = nowUs + SAMPLE_PERIOD_US;
+    }
+
+    sensors_event_t a, g, temp;
+    mpu.getEvent(&a, &g, &temp);
+
+    float ax = a.acceleration.x / GRAVITY_MS2;
+    float ay = a.acceleration.y / GRAVITY_MS2;
+    float az = a.acceleration.z / GRAVITY_MS2;
+    float gx = g.gyro.x * RAD_TO_DEG;
+    float gy = g.gyro.y * RAD_TO_DEG;
+    float gz = g.gyro.z * RAD_TO_DEG;
+
+    float totalG = sqrtf(ax * ax + ay * ay + az * az);
+    float imp = fabsf(totalG - baselineG);
+    currentImpactG = imp;
+
+    float da = 0.0f;
+    float dg = 0.0f;
+    if (detPrevValid) {
+        float dax = ax - detPrevAx;
+        float day = ay - detPrevAy;
+        float daz = az - detPrevAz;
+        da = sqrtf(dax * dax + day * day + daz * daz);
+
+        float dgx = gx - detPrevGx;
+        float dgy = gy - detPrevGy;
+        float dgz = gz - detPrevGz;
+        dg = sqrtf(dgx * dgx + dgy * dgy + dgz * dgz);
+    } else {
+        detPrevValid = true;
+    }
+    detPrevAx = ax; detPrevAy = ay; detPrevAz = az;
+    detPrevGx = gx; detPrevGy = gy; detPrevGz = gz;
+
+    bool inCooldown = (lastShotMs != 0) && (now - lastShotMs < SHOT_COOLDOWN_MS);
+    if (inCooldown) {
+        detState = DET_IDLE;
+        detBufLen = 0;
+        return;
+    }
+
+    // 进入捕获门槛：默认 3.5G，随 TH 下调自动放宽（最低 1.5G）
+    float entryTh = stats.thresholdG * 0.6f;
+    if (entryTh > 3.5f) entryTh = 3.5f;
+    if (entryTh < 1.5f) entryTh = 1.5f;
+
+    if (detState == DET_IDLE) {
+        if (imp >= entryTh) {
+            detState = DET_CAPTURING;
+            detBufImp[0] = imp;
+            detBufDa[0]  = da;
+            detBufDg[0]  = dg;
+            detBufLen    = 1;
+            detPeakIdx   = 0;
+            detPeakG     = imp;
+        } else if (imp < 0.35f) {
+            baselineG = baselineG * 0.98f + totalG * 0.02f;
+        }
+        return;
+    }
+
+    // DET_CAPTURING：记录主峰后 150ms 余振窗口（期间暂缓 OLED 刷新保证 200Hz 零丢帧）
+    uint8_t curIdx = detBufLen;
+    if (curIdx < DET_BUF_CAPACITY) {
+        detBufImp[curIdx] = imp;
+        detBufDa[curIdx]  = da;
+        detBufDg[curIdx]  = dg;
+        detBufLen++;
+    }
+
+    if (curIdx <= DET_PEAK_SEARCH_FRAMES && imp > detPeakG) {
+        detPeakG   = imp;
+        detPeakIdx = curIdx;
+    }
+
+    if (curIdx >= static_cast<uint8_t>(detPeakIdx + DET_RING_END_OFFSET) || detBufLen >= DET_BUF_CAPACITY) {
+        uint8_t s0 = detPeakIdx + DET_RING_START_OFFSET;
+        uint8_t s1 = detPeakIdx + DET_RING_END_OFFSET + 1;
+        if (s1 > detBufLen) s1 = detBufLen;
+
+        float sumPa = 0.0f;
+        float sumPg = 0.0f;
+        uint8_t count = (s1 > s0) ? static_cast<uint8_t>(s1 - s0) : 0;
+        for (uint8_t k = s0; k < s1; k++) {
+            sumPa += detBufImp[k] * detBufDa[k];
+            sumPg += detBufImp[k] * detBufDg[k];
+        }
+        float ringPa = (count > 0) ? (sumPa / count) : 0.0f;
+        float ringPg = (count > 0) ? (sumPg / count) : 0.0f;
+        float paNorm = ringPa / (detPeakG > 0.1f ? detPeakG : 0.1f);
+
+        // App 阈值联动缩放：TH >= 6G 时保持 1.0 强抗摔；TH < 6G 时线性温和放宽适配轻磅弓
+        float sc = stats.thresholdG / DET_REF_THRESHOLD_G;
+        if (sc > 1.0f) sc = 1.0f;
+        if (sc < DET_MIN_SCALE) sc = DET_MIN_SCALE;
+
+        float thPa = DET_BASE_RING_PA * sc;
+        float thPg = DET_BASE_RING_PG * sc;
+
+        bool passed = (detPeakG >= stats.thresholdG) &&
+                      (ringPa   >= thPa) &&
+                      (ringPg   >= thPg) &&
+                      (paNorm   >= DET_MIN_PA_NORM);
+
+        float finalPeak = detPeakG;
+        detState  = DET_IDLE;
+        detBufLen = 0;
+
+        if (passed) {
+            confirmShot(now, finalPeak, ringPa, ringPg, paNorm);
+        } else {
+            // 干扰拦截：不锁冷却，防止搭箭轻碰误吃紧随其后的真撒放
+            Serial.printf("[DROP] 干扰已过滤 | pk=%.2fG(>=%.1f) pa=%.2f(>=%.2f) pg=%.0f(>=%.0f) norm=%.2f(>=%.2f)\n",
+                          finalPeak, stats.thresholdG, ringPa, thPa, ringPg, thPg, paNorm, DET_MIN_PA_NORM);
+        }
     }
 }
 
@@ -1065,11 +1277,6 @@ void loop() {
         return;
     }
 
-    if (now - lastBatSampleMs >= BAT_SAMPLE_MS) {
-        lastBatSampleMs = now;
-        sampleBattery(now, false);
-    }
-
     if (Serial.available()) {
         char c = Serial.read();
         wakeScreen(now);
@@ -1082,68 +1289,31 @@ void loop() {
     checkScreenSleep(now);
 
     if (!mpuReady) {
+        if (now - lastBatSampleMs >= BAT_SAMPLE_MS) {
+            lastBatSampleMs = now;
+            sampleBattery(now, false);
+        }
         delay(20);
         return;
     }
 
-    sensors_event_t a, g, temp;
-    mpu.getEvent(&a, &g, &temp);
+    stepShotDetector(now);
 
-    float ax = a.acceleration.x / GRAVITY_MS2;
-    float ay = a.acceleration.y / GRAVITY_MS2;
-    float az = a.acceleration.z / GRAVITY_MS2;
-
-    float totalG = sqrtf(ax * ax + ay * ay + az * az);
-    currentImpactG = fabsf(totalG - baselineG);
-
-    bool inCooldown = (lastShotMs != 0) && (now - lastShotMs < SHOT_COOLDOWN_MS);
-
-    if (!inCooldown && currentImpactG >= stats.thresholdG) {
-        wakeScreen(now);
-        stats.groupArrows++;
-        stats.totalArrows++;
-        lastShotMs = now;
-        capturingPeak = true;
-        currentPeakCandidateG = currentImpactG;
-        stats.lastPeakG = currentImpactG;
-        inCooldown = true;
-
-        saveStats();
-        syncBleStatus();
-
-        if (stats.groupTarget > 0 && stats.groupArrows == stats.groupTarget) {
-            buzzer.playGroupFull();
-            Serial.printf("[SHOT] 第%lu组已满(%lu/%u箭)! 总计:%lu | 瞬时: %.2fG\n",
-                          stats.groupIndex, stats.groupArrows, stats.groupTarget,
-                          stats.totalArrows, currentImpactG);
-        } else {
-            buzzer.playShot();
-            Serial.printf("[SHOT] 第%lu组第%lu箭 (总计:%lu) | 瞬时: %.2fG\n",
-                          stats.groupIndex, stats.groupArrows, stats.totalArrows, currentImpactG);
-        }
-
-        updateDisplay(true);
-        lastDisplayMs = now;
-    } else if (!inCooldown && currentImpactG < 0.35f) {
-        baselineG = baselineG * 0.98f + totalG * 0.02f;
+    // 捕获余振窗口（155~200ms）期间暂缓耗时的 OLED 刷新与 ADC 采样，确保 200Hz 零丢帧
+    if (detState == DET_CAPTURING) {
+        return;
     }
 
-    if (capturingPeak) {
-        if (currentImpactG > currentPeakCandidateG) {
-            currentPeakCandidateG = currentImpactG;
-            stats.lastPeakG = currentPeakCandidateG;
-        }
-        if (now - lastShotMs >= PEAK_CAPTURE_MS) {
-            capturingPeak = false;
-            syncBleStatus();
-            Serial.printf("   └─ 本次最高峰值: %.2fG\n", stats.lastPeakG);
-        }
+    if (now - lastBatSampleMs >= BAT_SAMPLE_MS) {
+        lastBatSampleMs = now;
+        sampleBattery(now, false);
     }
 
     if (now - lastDisplayMs >= DISPLAY_INTERVAL_MS) {
         lastDisplayMs = now;
+        bool inCooldown = (lastShotMs != 0) && (now - lastShotMs < SHOT_COOLDOWN_MS);
         updateDisplay(inCooldown);
     }
 
-    delay(4);
+    delay(1);
 }
