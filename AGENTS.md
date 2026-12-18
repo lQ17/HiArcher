@@ -17,7 +17,7 @@
 ## 2. 硬件清单与接线表（面包板验证阶段）
 
 - **主控板**：ESP32-CP2102（ESP32-WROOM-32 DevKit，`board = esp32dev`）
-- **显示屏**：0.91 英寸 OLED（SSD1306，128×32，I2C 地址 `0x3C`）
+- **显示屏**：0.96 英寸 OLED（SSD1306，128×64，I2C 地址 `0x3C`）
 - **传感器**：MPU6050 六轴模块（I2C 地址 `0x68`，量程配置为 `±16G`、滤波 `94Hz`）
 - **按键**：1 个微动按键（预留兼容板载 `BOOT` 键 `GPIO 0`）
 - **蜂鸣器与静音开关**：1 个无源蜂鸣器（低电平触发，PWM 驱动多音调音效）+ 1 个三引脚拨动开关（物理静音）
@@ -68,9 +68,10 @@ d:\HiArcher\
 └── android\                # 安卓原生应用（Kotlin + Jetpack Compose，纯命令行 Gradle 构建）
     ├── gradlew.bat / build.gradle.kts / settings.gradle.kts
     └── app\src\main\java\com\hiarcher\app\
-        ├── MainActivity.kt     # Material 3 实时计数看板与训练历史双 Tab UI
-        ├── BleManager.kt       # 原生 BLE 扫描、MTU 协商、状态 Notify 与指令下发
-        └── SessionStorage.kt   # SharedPreferences 本地训练历史持久化
+        ├── MainActivity.kt     # Material 3 实时计数看板、六轴样本采集打标与训练历史三 Tab UI
+        ├── BleManager.kt       # 原生 BLE 扫描、MTU 247 协商、状态 Notify、指令下发与六轴二进制样本接收
+        ├── SessionStorage.kt   # SharedPreferences 本地训练历史持久化
+        └── SampleStorage.kt    # 六轴样本 CSV 持久化存储、正/负样本索引管理与一键打包 ZIP 导出
 ```
 
 ---
@@ -78,9 +79,9 @@ d:\HiArcher\
 ## 5. 关键设计与已解决的问题
 1. **±16G 量程与全向检测**：弓身撒放瞬时冲击大，MPU6050 必须设为 `±16G`；采用三轴合成加速度减静态基线 `|sqrt(ax²+ay²+az²) - baselineG|`，不挑安装角度。
 2. **静止 0.1G 零偏消除**：实测该块 MPU6050 在 ±16G 下静止合加速度约 `0.92G~0.93G`。通过「开机 0.5s 采样校准 + 非触发状态缓慢滑动平均跟踪基线」彻底消除静止及换角度后的残差。
-3. **单按键三操作**：单击切视图（分组/总计）、双击开启下一组、长按 1.5s 全部清零。
-4. **NVS 掉电保存**：使用 ESP32 `Preferences`（命名空间 `"hiarcher"`）持久化 `total`、`grpIdx`、`grpCnt`、`thresh`。
-5. **BLE 选型**：使用 `NimBLE-Arduino` 替代 Bluedroid 以大幅节省内存与功耗；协议见 `docs/ble-protocol.md`。
+3. **单按键四操作**：单击切视图（分组/总计）、双击开启下一组、三击触发六轴样本录制（需已连接蓝牙；录制中单击可取消）、长按 1.5s 全部清零。
+4. **NVS 掉电保存**：使用 ESP32 `Preferences`（命名空间 `"hiarcher"`）持久化 `total`、`grpIdx`、`grpCnt`、`thresh`、`grpTgt`、`mute`、`recCd`、`recDur`。
+5. **BLE 选型**：使用 `NimBLE-Arduino` 替代 Bluedroid 以大幅节省内存与功耗；MTU 协商至 `247` 支持 200Hz 六轴样本批量回传；协议见 `docs/ble-protocol.md`。
 
 ---
 
@@ -93,4 +94,5 @@ d:\HiArcher\
 - [x] 阶段 5.5：接入无源蜂鸣器（低电平触发、非阻塞多音调）、三引脚拨动开关物理静音、满组双响提醒与小程序联动
 - [x] 阶段 5.8：电源方案定型（TP4056 + 1000mAh + 总开关 + S08 3.3V），固件 v0.5 新增 100kΩ×2 电量检测、低电提醒与 3 分钟自动息屏省电
 - [x] 阶段 5.9：搭建零 Android Studio 的纯命令行 Android 原生环境（JDK 17 + cmdline-tools + Gradle 8.7，总计 1.47GB 全在 D 盘），完成 Kotlin + Jetpack Compose 原生版 MVP 并通过 ADB 真机安装启动
-- [ ] 阶段 6：洞洞板焊接 + 接入锂电池供电测试 + 真弓实测标定撒放阈值
+- [x] 阶段 5.10：固件 v0.6 + Android App 新增「200Hz 六轴样本采集」功能（按键三击 / App 触发、可调倒计时与录制时长、RAM 缓冲录完直传 BLE、现场打标正/负样本与备注、一键导出 CSV/ZIP）
+- [ ] 阶段 6：洞洞板焊接 + 接入锂电池供电测试 + 真弓实测采集样本并分析标定识别算法

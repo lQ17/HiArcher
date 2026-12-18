@@ -18,7 +18,7 @@ constexpr uint8_t PIN_MUTE_SW = 19;  // 三引脚拨动开关中间脚（接 GND
 constexpr uint8_t PIN_BAT_ADC = 34;  // 锂电池分压采样脚 (100kΩ + 100kΩ，位于总开关后端)
 
 constexpr uint8_t OLED_WIDTH  = 128;
-constexpr uint8_t OLED_HEIGHT = 32;
+constexpr uint8_t OLED_HEIGHT = 64;
 constexpr uint8_t OLED_ADDR   = 0x3C;
 
 // ===================== 射箭检测与省电参数 =====================
@@ -32,6 +32,26 @@ constexpr uint32_t PEAK_CAPTURE_MS      = 120;
 constexpr uint32_t DISPLAY_INTERVAL_MS  = 100;
 constexpr uint32_t SCREEN_TIMEOUT_MS    = 180000;  // 3 分钟无操作自动息屏省电
 constexpr float    GRAVITY_MS2          = 9.80665f;
+
+// ===================== 样本录制参数 (200Hz 六轴 RAM 缓冲) =====================
+constexpr uint16_t SAMPLE_RATE_HZ       = 200;
+constexpr uint32_t SAMPLE_PERIOD_US     = 1000000UL / SAMPLE_RATE_HZ; // 5000us
+constexpr uint8_t  DEFAULT_REC_COUNTDOWN = 5;
+constexpr uint8_t  MIN_REC_COUNTDOWN     = 0;
+constexpr uint8_t  MAX_REC_COUNTDOWN     = 15;
+constexpr uint8_t  DEFAULT_REC_DURATION  = 10;
+constexpr uint8_t  MIN_REC_DURATION      = 3;
+constexpr uint8_t  MAX_REC_DURATION      = 15;
+constexpr uint16_t MAX_SAMPLE_FRAMES     = SAMPLE_RATE_HZ * MAX_REC_DURATION; // 3000 帧 ≈ 42KB
+constexpr uint32_t UPLOAD_PKT_INTERVAL_MS = 12;
+
+constexpr uint8_t  PKT_TYPE_CTRL         = 0x01;
+constexpr uint8_t  PKT_TYPE_DATA         = 0x02;
+constexpr uint8_t  CTRL_EVT_COUNTDOWN    = 0x01;
+constexpr uint8_t  CTRL_EVT_RECORDING    = 0x02;
+constexpr uint8_t  CTRL_EVT_UPLOAD_START = 0x03;
+constexpr uint8_t  CTRL_EVT_UPLOAD_DONE  = 0x04;
+constexpr uint8_t  CTRL_EVT_ABORTED      = 0x05;
 
 // ===================== 电池电量采样参数 =====================
 constexpr float    BAT_DIVIDER_RATIO    = 2.0f;    // 两颗等值电阻 (100kΩ + 100kΩ)
@@ -49,13 +69,35 @@ constexpr uint32_t SW_DEBOUNCE_MS      = 30;
 constexpr uint32_t TOAST_DURATION_MS   = 700;
 
 struct SessionStats {
-    uint32_t totalArrows = 0;
-    uint32_t groupIndex  = 1;
-    uint32_t groupArrows = 0;
-    float    lastPeakG   = 0.0f;
-    float    thresholdG  = DEFAULT_THRESHOLD_G;
-    uint8_t  groupTarget = DEFAULT_GROUP_TARGET;
-    bool     softMuted   = false;
+    uint32_t totalArrows     = 0;
+    uint32_t groupIndex      = 1;
+    uint32_t groupArrows     = 0;
+    float    lastPeakG       = 0.0f;
+    float    thresholdG      = DEFAULT_THRESHOLD_G;
+    uint8_t  groupTarget     = DEFAULT_GROUP_TARGET;
+    bool     softMuted       = false;
+    uint8_t  recCountdownSec = DEFAULT_REC_COUNTDOWN;
+    uint8_t  recDurationSec  = DEFAULT_REC_DURATION;
+};
+
+#pragma pack(push, 1)
+struct ImuSampleFrame {
+    uint16_t dtMs;
+    int16_t  axMg;
+    int16_t  ayMg;
+    int16_t  azMg;
+    int16_t  gxD10;
+    int16_t  gyD10;
+    int16_t  gzD10;
+};
+#pragma pack(pop)
+static_assert(sizeof(ImuSampleFrame) == 14, "ImuSampleFrame must be 14 bytes");
+
+enum RecState : uint8_t {
+    REC_IDLE = 0,
+    REC_COUNTDOWN,
+    REC_RECORDING,
+    REC_UPLOADING
 };
 
 enum DisplayView : uint8_t {
@@ -107,6 +149,23 @@ uint32_t btnLastReleaseMs = 0;
 bool     hwMutedRawLast   = false;
 bool     hwMuted          = false;
 uint32_t hwMutedChangeMs  = 0;
+
+// 样本录制状态与静态 RAM 缓冲 (42KB)
+ImuSampleFrame sampleBuffer[MAX_SAMPLE_FRAMES];
+RecState recState             = REC_IDLE;
+uint8_t  recActiveCountdown   = DEFAULT_REC_COUNTDOWN;
+uint8_t  recActiveDuration    = DEFAULT_REC_DURATION;
+uint8_t  recCountdownRem      = 0;
+uint32_t recCountdownLastMs   = 0;
+uint32_t recStartMs           = 0;
+uint32_t recNextSampleUs      = 0;
+uint16_t recTargetFrames      = 0;
+uint16_t recCapturedFrames    = 0;
+float    recWindowPeakG       = 0.0f;
+uint16_t recUploadCursor      = 0;
+uint32_t recLastUploadMs      = 0;
+uint8_t  recUploadRetries     = 0;
+uint8_t  recLastShownPct      = 255;
 
 bool isEffectiveMuted() {
     return hwMuted || stats.softMuted;
@@ -194,7 +253,8 @@ void sampleBattery(uint32_t now, bool initial = false) {
         bleService.publishStatus(
             stats.totalArrows, stats.groupIndex, stats.groupArrows,
             stats.lastPeakG, stats.thresholdG, stats.groupTarget,
-            isEffectiveMuted(), batteryPct
+            isEffectiveMuted(), batteryPct,
+            stats.recCountdownSec, stats.recDurationSec
         );
     }
 }
@@ -202,12 +262,14 @@ void sampleBattery(uint32_t now, bool initial = false) {
 // ===================== NVS 掉电保存 =====================
 void loadStats() {
     prefs.begin("hiarcher", true);
-    stats.totalArrows = prefs.getUInt("total", 0);
-    stats.groupIndex  = prefs.getUInt("grpIdx", 1);
-    stats.groupArrows = prefs.getUInt("grpCnt", 0);
-    stats.thresholdG  = prefs.getFloat("thresh", DEFAULT_THRESHOLD_G);
-    stats.groupTarget = prefs.getUChar("grpTgt", DEFAULT_GROUP_TARGET);
-    stats.softMuted   = prefs.getBool("mute", false);
+    stats.totalArrows     = prefs.getUInt("total", 0);
+    stats.groupIndex      = prefs.getUInt("grpIdx", 1);
+    stats.groupArrows     = prefs.getUInt("grpCnt", 0);
+    stats.thresholdG      = prefs.getFloat("thresh", DEFAULT_THRESHOLD_G);
+    stats.groupTarget     = prefs.getUChar("grpTgt", DEFAULT_GROUP_TARGET);
+    stats.softMuted       = prefs.getBool("mute", false);
+    stats.recCountdownSec = prefs.getUChar("recCd", DEFAULT_REC_COUNTDOWN);
+    stats.recDurationSec  = prefs.getUChar("recDur", DEFAULT_REC_DURATION);
     prefs.end();
 
     if (stats.groupIndex == 0) stats.groupIndex = 1;
@@ -217,10 +279,17 @@ void loadStats() {
     if (stats.groupTarget > MAX_GROUP_TARGET) {
         stats.groupTarget = DEFAULT_GROUP_TARGET;
     }
+    if (stats.recCountdownSec > MAX_REC_COUNTDOWN) {
+        stats.recCountdownSec = DEFAULT_REC_COUNTDOWN;
+    }
+    if (stats.recDurationSec < MIN_REC_DURATION || stats.recDurationSec > MAX_REC_DURATION) {
+        stats.recDurationSec = DEFAULT_REC_DURATION;
+    }
 
-    Serial.printf("[NVS] 已恢复: 总计=%lu, 第%lu组=%lu箭, 阈值=%.1fG, 满组=%u, 软静音=%d\n",
+    Serial.printf("[NVS] 已恢复: 总计=%lu, 第%lu组=%lu箭, 阈值=%.1fG, 满组=%u, 软静音=%d, 录制=%us/%us\n",
                   stats.totalArrows, stats.groupIndex, stats.groupArrows,
-                  stats.thresholdG, stats.groupTarget, stats.softMuted ? 1 : 0);
+                  stats.thresholdG, stats.groupTarget, stats.softMuted ? 1 : 0,
+                  stats.recCountdownSec, stats.recDurationSec);
 }
 
 void saveStats() {
@@ -231,6 +300,8 @@ void saveStats() {
     prefs.putFloat("thresh", stats.thresholdG);
     prefs.putUChar("grpTgt", stats.groupTarget);
     prefs.putBool("mute",    stats.softMuted);
+    prefs.putUChar("recCd",  stats.recCountdownSec);
+    prefs.putUChar("recDur", stats.recDurationSec);
     prefs.end();
 }
 
@@ -243,7 +314,9 @@ void syncBleStatus() {
         stats.thresholdG,
         stats.groupTarget,
         isEffectiveMuted(),
-        batteryPct
+        batteryPct,
+        stats.recCountdownSec,
+        stats.recDurationSec
     );
 }
 
@@ -258,15 +331,18 @@ void drawSimpleMessage(const char* line1, const char* line2 = nullptr) {
     if (!oledReady || screenSleeping) return;
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
+    display.drawRoundRect(0, 16, OLED_WIDTH, 48, 4, SSD1306_WHITE);
     if (line2 == nullptr) {
         display.setTextSize(2);
-        display.setCursor(8, 8);
+        int16_t x = (OLED_WIDTH - static_cast<int16_t>(strlen(line1)) * 12) / 2;
+        if (x < 4) x = 4;
+        display.setCursor(x, 32);
         display.println(line1);
     } else {
         display.setTextSize(1);
-        display.setCursor(0, 4);
+        display.setCursor(8, 26);
         display.println(line1);
-        display.setCursor(0, 18);
+        display.setCursor(8, 42);
         display.println(line2);
     }
     display.display();
@@ -283,62 +359,76 @@ void updateDisplay(bool inCooldown) {
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
 
-    uint32_t mainNumber = (currentView == VIEW_GROUP) ? stats.groupArrows : stats.totalArrows;
-
-    if (mainNumber >= 1000) {
-        display.setTextSize(2);
-        display.setCursor(0, 8);
-    } else {
-        display.setTextSize(3);
-        display.setCursor(0, 5);
-    }
-    display.print(mainNumber);
-
-    // 右侧信息栏
+    // 顶部状态栏 (Y = 0..15，完美兼容 0.96" 黄蓝双色屏顶部黄色区与单色屏)
     display.setTextSize(1);
+    display.setCursor(0, 2);
     if (currentView == VIEW_GROUP) {
-        display.setCursor(56, 0);
         if (inCooldown) {
-            display.printf("G%lu SHOT", stats.groupIndex);
+            display.printf("G%lu SHOT!", stats.groupIndex);
         } else if (stats.groupTarget > 0 && stats.groupArrows >= stats.groupTarget) {
-            display.printf("G%lu FULL", stats.groupIndex);
+            display.printf("G%lu FULL!", stats.groupIndex);
         } else {
             display.printf("G%lu RDY", stats.groupIndex);
         }
-        display.setCursor(56, 12);
-        display.printf("Tot:%lu", stats.totalArrows);
-        display.setCursor(56, 23);
-        display.printf("Pk:%.1fG", stats.lastPeakG);
     } else {
-        display.setCursor(56, 0);
         display.print(inCooldown ? F("SHOT!") : F("TOTAL"));
-        display.setCursor(56, 12);
-        display.printf("Grp:%lu", stats.groupIndex);
-        display.setCursor(56, 23);
-        display.printf("Nw:%.1fG", currentImpactG);
     }
 
-    // 右上角蓝牙连接状态徽章
-    if (bleService.isConnected()) {
-        display.fillRect(113, 0, 15, 9, SSD1306_WHITE);
+    // 顶部中栏：电池电量百分比（接入电池分压后自动显示）
+    if (batteryPct >= 0) {
+        display.setCursor(60, 2);
+        display.printf("%3d%%", batteryPct);
+    }
+
+    // 顶部右侧：静音标识 "M" 与蓝牙连接徽章 "BT"
+    if (isEffectiveMuted()) {
+        display.fillRect(98, 1, 11, 10, SSD1306_WHITE);
         display.setTextColor(SSD1306_BLACK);
-        display.setCursor(115, 1);
+        display.setCursor(101, 2);
+        display.print(F("M"));
+        display.setTextColor(SSD1306_WHITE);
+    }
+
+    if (bleService.isConnected()) {
+        display.fillRect(112, 1, 16, 10, SSD1306_WHITE);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(114, 2);
         display.print(F("BT"));
         display.setTextColor(SSD1306_WHITE);
     }
 
-    // 右中栏电池电量百分比（接入电池分压后自动显示）
-    if (batteryPct >= 0) {
-        display.setCursor(100, 12);
-        display.printf("%3d%%", batteryPct);
-    }
+    display.drawFastHLine(0, 14, OLED_WIDTH, SSD1306_WHITE);
 
-    // 右下角静音标识 "M"
-    if (isEffectiveMuted()) {
-        display.fillRect(118, 22, 10, 10, SSD1306_WHITE);
-        display.setTextColor(SSD1306_BLACK);
-        display.setCursor(120, 23);
-        display.print(F("M"));
+    // 主显示区左侧：超大号箭数 (Y = 16..63)
+    uint32_t mainNumber = (currentView == VIEW_GROUP) ? stats.groupArrows : stats.totalArrows;
+    if (mainNumber >= 1000) {
+        display.setTextSize(2);
+        display.setCursor(0, 32);
+    } else if (mainNumber >= 100) {
+        display.setTextSize(3);
+        display.setCursor(0, 28);
+    } else {
+        display.setTextSize(4);
+        display.setCursor(2, 24);
+    }
+    display.print(mainNumber);
+
+    // 主显示区右侧：三行详细指标
+    display.setTextSize(1);
+    if (currentView == VIEW_GROUP) {
+        display.setCursor(58, 21);
+        display.printf("Tot:%lu", stats.totalArrows);
+        display.setCursor(58, 36);
+        display.printf("Pk :%.1fG", stats.lastPeakG);
+        display.setCursor(58, 51);
+        display.printf("Th :%.1fG", stats.thresholdG);
+    } else {
+        display.setCursor(58, 21);
+        display.printf("Grp:#%lu(%lu)", stats.groupIndex, stats.groupArrows);
+        display.setCursor(58, 36);
+        display.printf("Pk :%.1fG", stats.lastPeakG);
+        display.setCursor(58, 51);
+        display.printf("Nw :%.1fG", currentImpactG);
     }
 
     display.display();
@@ -425,6 +515,310 @@ void updateSoftMute(bool mute) {
     updateDisplay(false);
 }
 
+// ===================== 样本录制与 BLE 批量回传 =====================
+int16_t clampInt16(float v) {
+    if (v > 32767.0f) return 32767;
+    if (v < -32767.0f) return -32767;
+    return static_cast<int16_t>(lroundf(v));
+}
+
+void drawRecScreen(const char* title, const char* bigText, const char* footer = nullptr) {
+    if (!oledReady || screenSleeping) return;
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+
+    display.setTextSize(1);
+    display.setCursor(0, 2);
+    display.print(title);
+    display.drawFastHLine(0, 14, OLED_WIDTH, SSD1306_WHITE);
+
+    display.setTextSize(3);
+    int16_t x = (OLED_WIDTH - static_cast<int16_t>(strlen(bigText)) * 18) / 2;
+    if (x < 2) x = 2;
+    display.setCursor(x, 22);
+    display.print(bigText);
+
+    if (footer != nullptr) {
+        display.setTextSize(1);
+        int16_t fx = (OLED_WIDTH - static_cast<int16_t>(strlen(footer)) * 6) / 2;
+        if (fx < 2) fx = 2;
+        display.setCursor(fx, 53);
+        display.print(footer);
+    }
+    display.display();
+}
+
+void sendCtrlCountdown(uint8_t remSec, uint8_t durSec) {
+    uint8_t pkt[4] = { PKT_TYPE_CTRL, CTRL_EVT_COUNTDOWN, remSec, durSec };
+    bleService.notifySampleBytes(pkt, sizeof(pkt));
+}
+
+void sendCtrlRecording(uint8_t durSec) {
+    uint8_t pkt[3] = { PKT_TYPE_CTRL, CTRL_EVT_RECORDING, durSec };
+    bleService.notifySampleBytes(pkt, sizeof(pkt));
+}
+
+void sendCtrlUploadStart(uint16_t totalFrames, uint16_t rateHz, uint16_t baseMg) {
+    uint8_t pkt[8];
+    pkt[0] = PKT_TYPE_CTRL;
+    pkt[1] = CTRL_EVT_UPLOAD_START;
+    pkt[2] = static_cast<uint8_t>(totalFrames & 0xFF);
+    pkt[3] = static_cast<uint8_t>((totalFrames >> 8) & 0xFF);
+    pkt[4] = static_cast<uint8_t>(rateHz & 0xFF);
+    pkt[5] = static_cast<uint8_t>((rateHz >> 8) & 0xFF);
+    pkt[6] = static_cast<uint8_t>(baseMg & 0xFF);
+    pkt[7] = static_cast<uint8_t>((baseMg >> 8) & 0xFF);
+    bleService.notifySampleBytes(pkt, sizeof(pkt));
+}
+
+void sendCtrlUploadDone(uint16_t totalFrames, uint16_t peakMg) {
+    uint8_t pkt[6];
+    pkt[0] = PKT_TYPE_CTRL;
+    pkt[1] = CTRL_EVT_UPLOAD_DONE;
+    pkt[2] = static_cast<uint8_t>(totalFrames & 0xFF);
+    pkt[3] = static_cast<uint8_t>((totalFrames >> 8) & 0xFF);
+    pkt[4] = static_cast<uint8_t>(peakMg & 0xFF);
+    pkt[5] = static_cast<uint8_t>((peakMg >> 8) & 0xFF);
+    bleService.notifySampleBytes(pkt, sizeof(pkt));
+}
+
+void sendCtrlAborted(uint8_t reason) {
+    uint8_t pkt[3] = { PKT_TYPE_CTRL, CTRL_EVT_ABORTED, reason };
+    bleService.notifySampleBytes(pkt, sizeof(pkt));
+}
+
+void updateRecConfig(int countdownSec, int durationSec, bool showFeedback = true) {
+    if (countdownSec < MIN_REC_COUNTDOWN) countdownSec = MIN_REC_COUNTDOWN;
+    if (countdownSec > MAX_REC_COUNTDOWN) countdownSec = MAX_REC_COUNTDOWN;
+    if (durationSec < MIN_REC_DURATION) durationSec = MIN_REC_DURATION;
+    if (durationSec > MAX_REC_DURATION) durationSec = MAX_REC_DURATION;
+
+    stats.recCountdownSec = static_cast<uint8_t>(countdownSec);
+    stats.recDurationSec  = static_cast<uint8_t>(durationSec);
+    saveStats();
+    syncBleStatus();
+
+    Serial.printf("[REC] 录制参数更新: 倒计时=%us, 时长=%us\n",
+                  stats.recCountdownSec, stats.recDurationSec);
+    if (showFeedback && recState == REC_IDLE) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "REC %us/%us", stats.recCountdownSec, stats.recDurationSec);
+        showToast(buf);
+        updateDisplay(false);
+    }
+}
+
+void enterRecordingPhase(uint32_t now) {
+    recState = REC_RECORDING;
+    recTargetFrames = static_cast<uint16_t>(recActiveDuration) * SAMPLE_RATE_HZ;
+    if (recTargetFrames > MAX_SAMPLE_FRAMES) recTargetFrames = MAX_SAMPLE_FRAMES;
+    recCapturedFrames = 0;
+    recWindowPeakG = 0.0f;
+
+    char big[16];
+    snprintf(big, sizeof(big), "%us", recActiveDuration);
+    drawRecScreen("RECORDING 200Hz", big, "Keep shooting...");
+    buzzer.playRecStart();
+    sendCtrlRecording(recActiveDuration);
+
+    recStartMs = millis();
+    recNextSampleUs = micros();
+    Serial.printf("[REC] 开始 200Hz 六轴录制: 目标 %u 帧 (%us)\n",
+                  recTargetFrames, recActiveDuration);
+}
+
+void startSampleRecording(uint8_t countdownSec, uint8_t durationSec) {
+    if (recState != REC_IDLE) {
+        Serial.println(F("[REC] 当前已在录制/回传中，忽略重复触发"));
+        return;
+    }
+    if (!mpuReady) {
+        buzzer.playError();
+        showToast("NO MPU6050");
+        updateDisplay(false);
+        return;
+    }
+    if (!bleService.isConnected()) {
+        buzzer.playError();
+        showToast("NEED BLE!");
+        updateDisplay(false);
+        Serial.println(F("[REC] 拒绝录制：必须先连接手机蓝牙"));
+        return;
+    }
+
+    if (countdownSec > MAX_REC_COUNTDOWN) countdownSec = MAX_REC_COUNTDOWN;
+    if (durationSec < MIN_REC_DURATION) durationSec = MIN_REC_DURATION;
+    if (durationSec > MAX_REC_DURATION) durationSec = MAX_REC_DURATION;
+
+    recActiveCountdown = countdownSec;
+    recActiveDuration  = durationSec;
+
+    uint32_t now = millis();
+    wakeScreen(now);
+
+    if (recActiveCountdown == 0) {
+        enterRecordingPhase(now);
+    } else {
+        recState = REC_COUNTDOWN;
+        recCountdownRem = recActiveCountdown;
+
+        char big[16];
+        snprintf(big, sizeof(big), "%u", recCountdownRem);
+        char foot[24];
+        snprintf(foot, sizeof(foot), "Rec %us (Click=Stop)", recActiveDuration);
+        drawRecScreen("READY COUNTDOWN", big, foot);
+        buzzer.playCountdownTick();
+        sendCtrlCountdown(recCountdownRem, recActiveDuration);
+        // 必须在耗时的 OLED 刷新与 BLE 发送之后再记录基准时刻
+        recCountdownLastMs = millis();
+        Serial.printf("[REC] 开始倒计时: %us (录制 %us)\n", recCountdownRem, recActiveDuration);
+    }
+}
+
+void abortSampleRecording(uint8_t reason) {
+    if (recState == REC_IDLE) return;
+    Serial.printf("[REC] 录制中止 (reason=%u)\n", reason);
+    recState = REC_IDLE;
+    if (bleService.isConnected()) {
+        sendCtrlAborted(reason);
+    }
+    buzzer.playError();
+    showToast(reason == 1 ? "BLE LOST" : "REC CANCEL");
+    updateDisplay(false);
+}
+
+void updateSampleRecorder(uint32_t now) {
+    if (recState == REC_IDLE) return;
+
+    // 录制/上传全流程要求蓝牙在线
+    if (!bleService.isConnected()) {
+        abortSampleRecording(1);
+        return;
+    }
+
+    if (recState == REC_COUNTDOWN) {
+        // 使用有符号差值，防止 now < recCountdownLastMs 时 uint32_t 下溢导致倒计时瞬间走完
+        if (static_cast<int32_t>(now - recCountdownLastMs) >= 1000) {
+            recCountdownLastMs = now;
+            if (recCountdownRem > 1) {
+                recCountdownRem--;
+                char big[16];
+                snprintf(big, sizeof(big), "%u", recCountdownRem);
+                char foot[24];
+                snprintf(foot, sizeof(foot), "Rec %us (Click=Stop)", recActiveDuration);
+                drawRecScreen("READY COUNTDOWN", big, foot);
+                buzzer.playCountdownTick();
+                sendCtrlCountdown(recCountdownRem, recActiveDuration);
+            } else {
+                enterRecordingPhase(now);
+            }
+        }
+        return;
+    }
+
+    if (recState == REC_RECORDING) {
+        uint32_t nowUs = micros();
+        if (static_cast<int32_t>(nowUs - recNextSampleUs) >= 0) {
+            recNextSampleUs += SAMPLE_PERIOD_US;
+            // 若严重滞后则追平，避免连续补采失真
+            if (static_cast<int32_t>(nowUs - recNextSampleUs) > static_cast<int32_t>(SAMPLE_PERIOD_US * 4)) {
+                recNextSampleUs = nowUs + SAMPLE_PERIOD_US;
+            }
+
+            sensors_event_t a, g, temp;
+            mpu.getEvent(&a, &g, &temp);
+
+            float axG = a.acceleration.x / GRAVITY_MS2;
+            float ayG = a.acceleration.y / GRAVITY_MS2;
+            float azG = a.acceleration.z / GRAVITY_MS2;
+            float totalG = sqrtf(axG * axG + ayG * ayG + azG * azG);
+            float impactG = fabsf(totalG - baselineG);
+            if (impactG > recWindowPeakG) {
+                recWindowPeakG = impactG;
+            }
+
+            ImuSampleFrame& f = sampleBuffer[recCapturedFrames];
+            uint32_t dt = millis() - recStartMs;
+            f.dtMs  = (dt > 65535UL) ? 65535 : static_cast<uint16_t>(dt);
+            f.axMg  = clampInt16(axG * 1000.0f);
+            f.ayMg  = clampInt16(ayG * 1000.0f);
+            f.azMg  = clampInt16(azG * 1000.0f);
+            f.gxD10 = clampInt16(g.gyro.x * RAD_TO_DEG * 10.0f);
+            f.gyD10 = clampInt16(g.gyro.y * RAD_TO_DEG * 10.0f);
+            f.gzD10 = clampInt16(g.gyro.z * RAD_TO_DEG * 10.0f);
+            recCapturedFrames++;
+
+            if (recCapturedFrames >= recTargetFrames) {
+                buzzer.playRecDone();
+                recState = REC_UPLOADING;
+                recUploadCursor = 0;
+                recUploadRetries = 0;
+                recLastShownPct = 255;
+                recLastUploadMs = millis() + 25; // 留 25ms 给 App 处理 UPLOAD_START
+
+                uint16_t baseMg = static_cast<uint16_t>(lroundf(baselineG * 1000.0f));
+                sendCtrlUploadStart(recCapturedFrames, SAMPLE_RATE_HZ, baseMg);
+                drawRecScreen("SENDING TO APP", "0%", "Do not disconnect");
+                Serial.printf("[REC] 录制完成: %u 帧, 峰值 %.2fG, 开始 BLE 回传 (MTU=%u)\n",
+                              recCapturedFrames, recWindowPeakG, bleService.getNegotiatedMtu());
+            }
+        }
+        return;
+    }
+
+    if (recState == REC_UPLOADING) {
+        if (static_cast<int32_t>(now - recLastUploadMs) < 0) return;
+
+        if (recUploadCursor >= recCapturedFrames) {
+            uint16_t peakMg = static_cast<uint16_t>(lroundf(recWindowPeakG * 1000.0f));
+            sendCtrlUploadDone(recCapturedFrames, peakMg);
+            recState = REC_IDLE;
+            showToast("UPLOAD OK");
+            updateDisplay(false);
+            Serial.printf("[REC] BLE 回传完成: 共 %u 帧\n", recCapturedFrames);
+            return;
+        }
+
+        uint16_t mtu = bleService.getNegotiatedMtu();
+        uint16_t maxPayload = (mtu > 23) ? (mtu - 3) : 20;
+        if (maxPayload > 240) maxPayload = 240;
+        uint8_t framesPerPkt = static_cast<uint8_t>((maxPayload - 4) / sizeof(ImuSampleFrame));
+        if (framesPerPkt < 1) framesPerPkt = 1;
+        if (framesPerPkt > 14) framesPerPkt = 14;
+
+        uint16_t remaining = recCapturedFrames - recUploadCursor;
+        uint8_t count = (remaining < framesPerPkt) ? static_cast<uint8_t>(remaining) : framesPerPkt;
+
+        uint8_t pkt[4 + 14 * sizeof(ImuSampleFrame)];
+        pkt[0] = PKT_TYPE_DATA;
+        pkt[1] = static_cast<uint8_t>(recUploadCursor & 0xFF);
+        pkt[2] = static_cast<uint8_t>((recUploadCursor >> 8) & 0xFF);
+        pkt[3] = count;
+        memcpy(&pkt[4], &sampleBuffer[recUploadCursor], count * sizeof(ImuSampleFrame));
+
+        size_t pktLen = 4 + count * sizeof(ImuSampleFrame);
+        if (bleService.notifySampleBytes(pkt, pktLen)) {
+            recUploadCursor += count;
+            recUploadRetries = 0;
+            recLastUploadMs = now + UPLOAD_PKT_INTERVAL_MS;
+
+            uint8_t pct = static_cast<uint8_t>((static_cast<uint32_t>(recUploadCursor) * 100UL) / recCapturedFrames);
+            if (recLastShownPct == 255 || pct >= recLastShownPct + 10 || pct == 100) {
+                recLastShownPct = pct;
+                char big[16];
+                snprintf(big, sizeof(big), "%u%%", pct);
+                drawRecScreen("SENDING TO APP", big, "BLE Transfer...");
+            }
+        } else {
+            recUploadRetries++;
+            recLastUploadMs = now + 20;
+            if (recUploadRetries >= 15) {
+                abortSampleRecording(1);
+            }
+        }
+    }
+}
+
 // ===================== BLE 指令与连接事件 =====================
 void handleBleEvents(uint32_t now) {
     if (bleService.popJustConnected()) {
@@ -453,6 +847,27 @@ void handleBleEvents(uint32_t now) {
         updateGroupTarget(upper.substring(3).toInt());
     } else if (upper.startsWith("MUTE:")) {
         updateSoftMute(upper.substring(5).toInt() != 0);
+    } else if (upper.startsWith("RECCFG:")) {
+        String arg = upper.substring(7);
+        int comma = arg.indexOf(',');
+        if (comma > 0) {
+            int cd = arg.substring(0, comma).toInt();
+            int dur = arg.substring(comma + 1).toInt();
+            updateRecConfig(cd, dur, true);
+        }
+    } else if (upper == "REC") {
+        startSampleRecording(stats.recCountdownSec, stats.recDurationSec);
+    } else if (upper.startsWith("REC:")) {
+        String arg = upper.substring(4);
+        int comma = arg.indexOf(',');
+        if (comma > 0) {
+            int cd = arg.substring(0, comma).toInt();
+            int dur = arg.substring(comma + 1).toInt();
+            updateRecConfig(cd, dur, false);
+            startSampleRecording(stats.recCountdownSec, stats.recDurationSec);
+        }
+    } else if (upper == "RECSTOP") {
+        abortSampleRecording(2);
     } else {
         Serial.printf("[BLE] 未知指令: %s\n", cmd.c_str());
     }
@@ -502,15 +917,23 @@ void handleButton(uint32_t now) {
                 btnPressStartMs = now;
                 btnLongHandled = false;
             } else if (!btnLongHandled) {
+                // 录制倒计时或录制过程中按一下即可取消
+                if (recState == REC_COUNTDOWN || recState == REC_RECORDING) {
+                    btnClickCount = 0;
+                    abortSampleRecording(2);
+                    return;
+                }
                 btnClickCount++;
                 btnLastReleaseMs = now;
-                if (btnClickCount == 2) {
+                if (btnClickCount >= 3) {
                     btnClickCount = 0;
-                    startNextGroup();
+                    startSampleRecording(stats.recCountdownSec, stats.recDurationSec);
                 }
             }
         }
     }
+
+    if (recState != REC_IDLE) return;
 
     if (btnStableState && !btnLongHandled && (now - btnPressStartMs >= BTN_LONG_PRESS_MS)) {
         btnLongHandled = true;
@@ -518,9 +941,14 @@ void handleButton(uint32_t now) {
         resetAllStats();
     }
 
-    if (btnClickCount == 1 && !btnStableState && (now - btnLastReleaseMs >= BTN_DOUBLE_CLICK_MS)) {
+    if (btnClickCount > 0 && !btnStableState && (now - btnLastReleaseMs >= BTN_DOUBLE_CLICK_MS)) {
+        uint8_t clicks = btnClickCount;
         btnClickCount = 0;
-        toggleView();
+        if (clicks == 1) {
+            toggleView();
+        } else if (clicks == 2) {
+            startNextGroup();
+        }
     }
 }
 
@@ -559,7 +987,7 @@ void calibrateBaseline() {
 void setup() {
     Serial.begin(115200);
     delay(300);
-    Serial.println(F("\n=== HiArcher 射箭统计器 v0.5 (电量检测+自动息屏+低电平蜂鸣器) ==="));
+    Serial.println(F("\n=== HiArcher 射箭统计器 v0.6 (200Hz六轴样本录制+BLE批量回传) ==="));
 
     pinMode(PIN_BTN, INPUT_PULLUP);
     pinMode(PIN_BOOT, INPUT_PULLUP);
@@ -591,7 +1019,7 @@ void setup() {
 
     if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
         oledReady = true;
-        Serial.println(F("[OK] OLED 0.91\" 初始化成功"));
+        Serial.println(F("[OK] OLED 0.96\" (128x64) 初始化成功"));
         drawSimpleMessage("HiArcher");
         delay(500);
     } else {
@@ -625,6 +1053,17 @@ void loop() {
     uint32_t now = millis();
 
     buzzer.update(now);
+    handleBleEvents(now);
+    handleButton(now);
+
+    if (recState != REC_IDLE) {
+        updateSampleRecorder(millis());
+        // 录制阶段 200Hz 紧循环不加 delay，避免采样抖动；其余阶段轻微让步
+        if (recState != REC_RECORDING) {
+            delay(2);
+        }
+        return;
+    }
 
     if (now - lastBatSampleMs >= BAT_SAMPLE_MS) {
         lastBatSampleMs = now;
@@ -639,9 +1078,7 @@ void loop() {
         else if (c == 'v' || c == 'V') toggleView();
     }
 
-    handleBleEvents(now);
     handleMuteSwitch(now);
-    handleButton(now);
     checkScreenSleep(now);
 
     if (!mpuReady) {

@@ -85,6 +85,30 @@ public:
         playSequence(seq, 4);
     }
 
+    // 录制倒计时滴声
+    void playCountdownTick() {
+        const ToneStep seq[] = {{2200, 35}};
+        playSequence(seq, 1);
+    }
+
+    // 开始录制：高音上升双鸣
+    void playRecStart() {
+        const ToneStep seq[] = {{2800, 50}, {0, 30}, {3400, 90}};
+        playSequence(seq, 3);
+    }
+
+    // 录制完成：清脆长鸣
+    void playRecDone() {
+        const ToneStep seq[] = {{3000, 240}};
+        playSequence(seq, 1);
+    }
+
+    // 错误/未连蓝牙：低沉双音
+    void playError() {
+        const ToneStep seq[] = {{900, 80}, {0, 40}, {700, 120}};
+        playSequence(seq, 3);
+    }
+
 private:
     void setIdleOutput() {
         if (pwmAttached_) {

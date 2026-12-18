@@ -22,6 +22,7 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
 import java.util.UUID
 
 enum class BleConnectionState {
@@ -40,13 +41,33 @@ data class ArcherStatus(
     val thresholdG: Float = 2.5f,
     val groupTarget: Int = 6,
     val muted: Boolean = false,
-    val batteryPct: Int = -1
+    val batteryPct: Int = -1,
+    val recCountdownSec: Int = 5,
+    val recDurationSec: Int = 10
+)
+
+enum class RecordingStage {
+    IDLE,
+    COUNTDOWN,
+    RECORDING,
+    UPLOADING
+}
+
+data class RecordingUiState(
+    val stage: RecordingStage = RecordingStage.IDLE,
+    val countdownRemSec: Int = 0,
+    val targetDurationSec: Int = 10,
+    val receivedFrames: Int = 0,
+    val expectedFrames: Int = 0,
+    val message: String = "",
+    val pendingSample: RecordedSampleData? = null
 )
 
 data class BleUiState(
     val connectionState: BleConnectionState = BleConnectionState.IDLE,
     val statusMsg: String = "点击右侧按钮搜索 HiArcher",
-    val archer: ArcherStatus = ArcherStatus()
+    val archer: ArcherStatus = ArcherStatus(),
+    val recording: RecordingUiState = RecordingUiState()
 )
 
 @SuppressLint("MissingPermission")
@@ -60,7 +81,16 @@ class BleManager(private val context: Context) {
         val SERVICE_UUID: UUID = UUID.fromString("4fafc201-1fb5-459e-8fcc-c5c9c331914b")
         val STATUS_CHAR_UUID: UUID = UUID.fromString("beb5483e-36e1-4688-b7f5-ea07361b26a8")
         val CMD_CHAR_UUID: UUID = UUID.fromString("1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e")
+        val SAMPLE_CHAR_UUID: UUID = UUID.fromString("d49f6c3a-51b2-4e77-9a81-3f2c8b0e5d10")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        private const val PKT_TYPE_CTRL = 0x01
+        private const val PKT_TYPE_DATA = 0x02
+        private const val CTRL_EVT_COUNTDOWN = 0x01
+        private const val CTRL_EVT_RECORDING = 0x02
+        private const val CTRL_EVT_UPLOAD_START = 0x03
+        private const val CTRL_EVT_UPLOAD_DONE = 0x04
+        private const val CTRL_EVT_ABORTED = 0x05
     }
 
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -70,6 +100,14 @@ class BleManager(private val context: Context) {
     private var gatt: BluetoothGatt? = null
     private var cmdCharacteristic: BluetoothGattCharacteristic? = null
     private var statusCharacteristic: BluetoothGattCharacteristic? = null
+    private var sampleCharacteristic: BluetoothGattCharacteristic? = null
+
+    // 样本接收缓存（单线程 BLE 回调写入）
+    private var rxFrames: Array<ImuSampleFrame?> = emptyArray()
+    private var rxExpectedFrames: Int = 0
+    private var rxReceivedCount: Int = 0
+    private var rxSampleRateHz: Int = 200
+    private var rxBaselineG: Float = 1.0f
 
     private val _uiState = MutableStateFlow(BleUiState())
     val uiState: StateFlow<BleUiState> = _uiState.asStateFlow()
@@ -103,14 +141,15 @@ class BleManager(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d(TAG, "GATT connected, requesting MTU 128")
+                Log.d(TAG, "GATT connected, requesting MTU 247")
                 updateState(BleConnectionState.CONNECTING, "已连接，正在发现服务...")
-                if (!gatt.requestMtu(128)) {
+                if (!gatt.requestMtu(247)) {
                     gatt.discoverServices()
                 }
             } else {
                 Log.d(TAG, "GATT disconnected (status=$status, newState=$newState)")
                 cleanupGatt()
+                resetRecordingOnDisconnect()
                 updateState(BleConnectionState.IDLE, "设备已断开连接")
             }
         }
@@ -138,6 +177,7 @@ class BleManager(private val context: Context) {
 
             statusCharacteristic = service.getCharacteristic(STATUS_CHAR_UUID)
             cmdCharacteristic = service.getCharacteristic(CMD_CHAR_UUID)
+            sampleCharacteristic = service.getCharacteristic(SAMPLE_CHAR_UUID)
 
             val stChar = statusCharacteristic
             if (stChar == null || cmdCharacteristic == null) {
@@ -146,20 +186,11 @@ class BleManager(private val context: Context) {
                 return
             }
 
-            gatt.setCharacteristicNotification(stChar, true)
-            val descriptor = stChar.getDescriptor(CCCD_UUID)
-            if (descriptor != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    gatt.writeDescriptor(descriptor)
+            if (!enableNotification(gatt, stChar)) {
+                val spChar = sampleCharacteristic
+                if (spChar == null || !enableNotification(gatt, spChar)) {
+                    finishConnectionSetup()
                 }
-            } else {
-                updateState(BleConnectionState.CONNECTED, "已连接 HiArcher")
-                sendCommand("SYNC")
             }
         }
 
@@ -168,11 +199,17 @@ class BleManager(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
-            if (descriptor.uuid == CCCD_UUID) {
-                Log.d(TAG, "Notify enabled (status=$status)")
-                updateState(BleConnectionState.CONNECTED, "已连接 HiArcher")
-                mainHandler.postDelayed({ sendCommand("SYNC") }, 200)
+            if (descriptor.uuid != CCCD_UUID) return
+            val charUuid = descriptor.characteristic?.uuid
+            Log.d(TAG, "Notify enabled for $charUuid (status=$status)")
+
+            if (charUuid == STATUS_CHAR_UUID) {
+                val spChar = sampleCharacteristic
+                if (spChar != null && enableNotification(gatt, spChar)) {
+                    return
+                }
             }
+            finishConnectionSetup()
         }
 
         // Android 13+
@@ -181,8 +218,9 @@ class BleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            if (characteristic.uuid == STATUS_CHAR_UUID) {
-                handleStatusPayload(value.toString(Charsets.UTF_8))
+            when (characteristic.uuid) {
+                STATUS_CHAR_UUID -> handleStatusPayload(value.toString(Charsets.UTF_8))
+                SAMPLE_CHAR_UUID -> handleSamplePayload(value)
             }
         }
 
@@ -193,11 +231,12 @@ class BleManager(private val context: Context) {
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-                characteristic.uuid == STATUS_CHAR_UUID
-            ) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 val bytes = characteristic.value ?: return
-                handleStatusPayload(bytes.toString(Charsets.UTF_8))
+                when (characteristic.uuid) {
+                    STATUS_CHAR_UUID -> handleStatusPayload(bytes.toString(Charsets.UTF_8))
+                    SAMPLE_CHAR_UUID -> handleSamplePayload(bytes)
+                }
             }
         }
     }
@@ -263,6 +302,59 @@ class BleManager(private val context: Context) {
         gatt = null
         cmdCharacteristic = null
         statusCharacteristic = null
+        sampleCharacteristic = null
+    }
+
+    private fun enableNotification(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic
+    ): Boolean {
+        gatt.setCharacteristicNotification(characteristic, true)
+        val descriptor = characteristic.getDescriptor(CCCD_UUID) ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothGatt.GATT_SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION")
+            gatt.writeDescriptor(descriptor)
+        }
+    }
+
+    private fun finishConnectionSetup() {
+        updateState(BleConnectionState.CONNECTED, "已连接 HiArcher")
+        mainHandler.postDelayed({ sendCommand("SYNC") }, 200)
+    }
+
+    private fun resetRecordingOnDisconnect() {
+        val curRec = _uiState.value.recording
+        if (curRec.stage != RecordingStage.IDLE) {
+            _uiState.value = _uiState.value.copy(
+                recording = curRec.copy(
+                    stage = RecordingStage.IDLE,
+                    message = "蓝牙已断开，录制中止"
+                )
+            )
+        }
+    }
+
+    fun sendRecConfig(countdownSec: Int, durationSec: Int): Boolean {
+        return sendCommand("RECCFG:$countdownSec,$durationSec")
+    }
+
+    fun startRecording(countdownSec: Int, durationSec: Int): Boolean {
+        return sendCommand("REC:$countdownSec,$durationSec")
+    }
+
+    fun stopRecording(): Boolean {
+        return sendCommand("RECSTOP")
+    }
+
+    fun clearPendingSample() {
+        val cur = _uiState.value
+        _uiState.value = cur.copy(
+            recording = cur.recording.copy(pendingSample = null, message = "")
+        )
     }
 
     fun sendCommand(cmd: String): Boolean {
@@ -312,6 +404,8 @@ class BleManager(private val context: Context) {
         val gt = parts.getOrNull(5)?.toIntOrNull() ?: prev.groupTarget
         val m = parts.getOrNull(6)?.toIntOrNull()?.let { it != 0 } ?: prev.muted
         val b = parts.getOrNull(7)?.toIntOrNull() ?: prev.batteryPct
+        val rc = parts.getOrNull(8)?.toIntOrNull() ?: prev.recCountdownSec
+        val rd = parts.getOrNull(9)?.toIntOrNull() ?: prev.recDurationSec
 
         val nextMax = if (t == 0) 0f else maxOf(prev.maxPeakG, pk)
 
@@ -325,9 +419,144 @@ class BleManager(private val context: Context) {
                 thresholdG = th,
                 groupTarget = gt,
                 muted = m,
-                batteryPct = b
+                batteryPct = b,
+                recCountdownSec = rc.coerceIn(0, 15),
+                recDurationSec = rd.coerceIn(3, 15)
             )
         )
+    }
+
+    private fun readUInt16LE(bytes: ByteArray, offset: Int): Int {
+        return (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+    }
+
+    private fun readInt16LE(bytes: ByteArray, offset: Int): Int {
+        return (((bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8))).toShort().toInt()
+    }
+
+    private fun handleSamplePayload(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val type = bytes[0].toInt() and 0xFF
+
+        if (type == PKT_TYPE_CTRL && bytes.size >= 2) {
+            val evt = bytes[1].toInt() and 0xFF
+            when (evt) {
+                CTRL_EVT_COUNTDOWN -> {
+                    val rem = if (bytes.size >= 3) bytes[2].toInt() and 0xFF else 0
+                    val dur = if (bytes.size >= 4) bytes[3].toInt() and 0xFF else 10
+                    _uiState.value = _uiState.value.copy(
+                        recording = _uiState.value.recording.copy(
+                            stage = RecordingStage.COUNTDOWN,
+                            countdownRemSec = rem,
+                            targetDurationSec = dur,
+                            message = "倒计时 ${rem} 秒，请准备动作..."
+                        )
+                    )
+                }
+
+                CTRL_EVT_RECORDING -> {
+                    val dur = if (bytes.size >= 3) bytes[2].toInt() and 0xFF else 10
+                    _uiState.value = _uiState.value.copy(
+                        recording = _uiState.value.recording.copy(
+                            stage = RecordingStage.RECORDING,
+                            countdownRemSec = 0,
+                            targetDurationSec = dur,
+                            receivedFrames = 0,
+                            expectedFrames = dur * 200,
+                            message = "正在以 200Hz 录制 ${dur} 秒六轴数据..."
+                        )
+                    )
+                }
+
+                CTRL_EVT_UPLOAD_START -> {
+                    if (bytes.size >= 8) {
+                        rxExpectedFrames = readUInt16LE(bytes, 2)
+                        rxSampleRateHz = readUInt16LE(bytes, 4)
+                        rxBaselineG = readUInt16LE(bytes, 6) / 1000.0f
+                        rxFrames = arrayOfNulls(rxExpectedFrames.coerceAtLeast(1))
+                        rxReceivedCount = 0
+                        Log.d(TAG, "UPLOAD_START: expected=$rxExpectedFrames, rate=$rxSampleRateHz, base=$rxBaselineG")
+                        _uiState.value = _uiState.value.copy(
+                            recording = _uiState.value.recording.copy(
+                                stage = RecordingStage.UPLOADING,
+                                receivedFrames = 0,
+                                expectedFrames = rxExpectedFrames,
+                                message = "录制完成，正在回传数据 (0/$rxExpectedFrames)..."
+                            )
+                        )
+                    }
+                }
+
+                CTRL_EVT_UPLOAD_DONE -> {
+                    val total = if (bytes.size >= 4) readUInt16LE(bytes, 2) else rxExpectedFrames
+                    val peakG = if (bytes.size >= 6) readUInt16LE(bytes, 4) / 1000.0f else 0f
+                    val list = rxFrames.filterNotNull()
+                    Log.d(TAG, "UPLOAD_DONE: got ${list.size}/$total frames, peak=${peakG}G")
+                    val recorded = RecordedSampleData(
+                        sampleRateHz = rxSampleRateHz,
+                        baselineG = rxBaselineG,
+                        peakG = peakG,
+                        expectedFrames = total,
+                        frames = list
+                    )
+                    _uiState.value = _uiState.value.copy(
+                        recording = RecordingUiState(
+                            stage = RecordingStage.IDLE,
+                            receivedFrames = list.size,
+                            expectedFrames = total,
+                            message = "已接收 ${list.size} 帧（峰值 ${String.format(Locale.US, "%.2f", peakG)}G）",
+                            pendingSample = recorded
+                        )
+                    )
+                }
+
+                CTRL_EVT_ABORTED -> {
+                    val reason = if (bytes.size >= 3) bytes[2].toInt() and 0xFF else 0
+                    val msg = if (reason == 1) "蓝牙连接异常，录制中止" else "录制已取消"
+                    _uiState.value = _uiState.value.copy(
+                        recording = _uiState.value.recording.copy(
+                            stage = RecordingStage.IDLE,
+                            message = msg
+                        )
+                    )
+                }
+            }
+            return
+        }
+
+        if (type == PKT_TYPE_DATA && bytes.size >= 4) {
+            val startIdx = readUInt16LE(bytes, 1)
+            val count = bytes[3].toInt() and 0xFF
+            var offset = 4
+            for (i in 0 until count) {
+                if (offset + 14 > bytes.size) break
+                val idx = startIdx + i
+                if (idx in rxFrames.indices) {
+                    if (rxFrames[idx] == null) {
+                        rxReceivedCount++
+                    }
+                    rxFrames[idx] = ImuSampleFrame(
+                        dtMs = readUInt16LE(bytes, offset),
+                        axG = readInt16LE(bytes, offset + 2) / 1000.0f,
+                        ayG = readInt16LE(bytes, offset + 4) / 1000.0f,
+                        azG = readInt16LE(bytes, offset + 6) / 1000.0f,
+                        gxDps = readInt16LE(bytes, offset + 8) / 10.0f,
+                        gyDps = readInt16LE(bytes, offset + 10) / 10.0f,
+                        gzDps = readInt16LE(bytes, offset + 12) / 10.0f
+                    )
+                }
+                offset += 14
+            }
+
+            _uiState.value = _uiState.value.copy(
+                recording = _uiState.value.recording.copy(
+                    stage = RecordingStage.UPLOADING,
+                    receivedFrames = rxReceivedCount,
+                    expectedFrames = rxExpectedFrames,
+                    message = "正在回传数据 ($rxReceivedCount/$rxExpectedFrames)..."
+                )
+            )
+        }
     }
 
     private fun updateState(state: BleConnectionState, msg: String) {

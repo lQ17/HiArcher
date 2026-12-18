@@ -1,6 +1,8 @@
 package com.hiarcher.app
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -10,9 +12,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,9 +33,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -69,6 +77,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -92,16 +102,22 @@ private val HiArcherDarkScheme = darkColorScheme(
 class MainActivity : ComponentActivity() {
     private lateinit var bleManager: BleManager
     private lateinit var storage: SessionStorage
+    private lateinit var sampleStorage: SampleStorage
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         bleManager = BleManager(applicationContext)
         storage = SessionStorage(applicationContext)
+        sampleStorage = SampleStorage(applicationContext)
 
         setContent {
             MaterialTheme(colorScheme = HiArcherDarkScheme) {
                 Surface(modifier = Modifier.fillMaxSize(), color = BgDark) {
-                    HiArcherApp(bleManager = bleManager, storage = storage)
+                    HiArcherApp(
+                        bleManager = bleManager,
+                        storage = storage,
+                        sampleStorage = sampleStorage
+                    )
                 }
             }
         }
@@ -114,11 +130,19 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun HiArcherApp(bleManager: BleManager, storage: SessionStorage) {
+fun HiArcherApp(
+    bleManager: BleManager,
+    storage: SessionStorage,
+    sampleStorage: SampleStorage
+) {
     val context = LocalContext.current
     val bleUiState by bleManager.uiState.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
     var sessions by remember { mutableStateOf(storage.getSessions()) }
+    var sampleRecords by remember { mutableStateOf(sampleStorage.getRecords()) }
+    var inspectingTitle by remember { mutableStateOf("") }
+    var inspectingSubtitle by remember { mutableStateOf("") }
+    var inspectingData by remember { mutableStateOf<RecordedSampleData?>(null) }
 
     val requiredPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -167,6 +191,12 @@ fun HiArcherApp(bleManager: BleManager, storage: SessionStorage) {
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.AddCircle, contentDescription = "样本采集") },
+                    label = { Text("样本采集") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Default.List, contentDescription = "训练历史") },
                     label = { Text("训练历史") }
                 )
@@ -174,8 +204,8 @@ fun HiArcherApp(bleManager: BleManager, storage: SessionStorage) {
         }
     ) { innerPadding ->
         Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
-            if (selectedTab == 0) {
-                DashboardScreen(
+            when (selectedTab) {
+                0 -> DashboardScreen(
                     uiState = bleUiState,
                     onToggleConnect = {
                         when (bleUiState.connectionState) {
@@ -236,8 +266,56 @@ fun HiArcherApp(bleManager: BleManager, storage: SessionStorage) {
                         }
                     }
                 )
-            } else {
-                HistoryScreen(
+
+                1 -> SampleCaptureScreen(
+                    uiState = bleUiState,
+                    records = sampleRecords,
+                    onUpdateConfig = { cd, dur ->
+                        if (bleManager.sendRecConfig(cd, dur)) {
+                            Toast.makeText(context, "已同步：倒计时 ${cd}s / 录制 ${dur}s", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onStartRecord = { cd, dur ->
+                        if (!bleManager.startRecording(cd, dur)) {
+                            Toast.makeText(context, "触发录制失败，请检查蓝牙连接", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onStopRecord = {
+                        bleManager.stopRecording()
+                    },
+                    onShareSingle = { record ->
+                        val f = sampleStorage.getCsvFile(record)
+                        if (f != null) {
+                            shareFile(context, f, "text/csv", "分享样本 ${record.fileName}")
+                        } else {
+                            Toast.makeText(context, "样本文件不存在", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onExportAll = {
+                        val zip = sampleStorage.exportAllAsZip()
+                        if (zip != null) {
+                            shareFile(context, zip, "application/zip", "导出全部样本 ZIP")
+                        } else {
+                            Toast.makeText(context, "暂无可导出的样本", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onDeleteRecord = { id ->
+                        sampleRecords = sampleStorage.deleteRecord(id)
+                    },
+                    onOpenRecord = { record ->
+                        val loaded = sampleStorage.loadSampleData(record)
+                        if (loaded != null) {
+                            val tag = if (record.isPositive) "正样本" else "负样本"
+                            inspectingTitle = "$tag · ${if (record.note.isNotEmpty()) record.note else "无备注"}"
+                            inspectingSubtitle = "${record.timeText}  |  ${record.fileName}"
+                            inspectingData = loaded
+                        } else {
+                            Toast.makeText(context, "读取样本 CSV 失败", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+
+                else -> HistoryScreen(
                     sessions = sessions,
                     onDelete = { id ->
                         sessions = storage.deleteSession(id)
@@ -245,6 +323,58 @@ fun HiArcherApp(bleManager: BleManager, storage: SessionStorage) {
                 )
             }
         }
+    }
+
+    // 无论停留在哪个 Tab，只要回传完成就立刻弹出样本打标弹窗
+    val pending = bleUiState.recording.pendingSample
+    if (pending != null) {
+        SampleTagDialog(
+            sample = pending,
+            thresholdG = bleUiState.archer.thresholdG,
+            onInspectChart = {
+                inspectingTitle = "本次新采集样本（未保存）"
+                inspectingSubtitle = "${pending.frames.size} 帧 · ${pending.sampleRateHz}Hz"
+                inspectingData = pending
+            },
+            onSave = { isPositive, note ->
+                sampleRecords = sampleStorage.saveSample(pending, isPositive, note)
+                bleManager.clearPendingSample()
+                Toast.makeText(
+                    context,
+                    if (isPositive) "已保存正样本" else "已保存负样本",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDiscard = {
+                bleManager.clearPendingSample()
+                Toast.makeText(context, "已丢弃本次样本", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    val chartData = inspectingData
+    if (chartData != null) {
+        SampleChartFullScreenDialog(
+            title = inspectingTitle,
+            subtitle = inspectingSubtitle,
+            data = chartData,
+            thresholdG = bleUiState.archer.thresholdG,
+            onDismiss = { inspectingData = null }
+        )
+    }
+}
+
+private fun shareFile(context: Context, file: File, mimeType: String, title: String) {
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, title))
+    } catch (e: Exception) {
+        Toast.makeText(context, "分享失败: ${e.message}", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -687,4 +817,430 @@ fun HistoryScreen(
             }
         }
     }
+}
+
+@Composable
+fun SampleCaptureScreen(
+    uiState: BleUiState,
+    records: List<SampleRecord>,
+    onUpdateConfig: (Int, Int) -> Unit,
+    onStartRecord: (Int, Int) -> Unit,
+    onStopRecord: () -> Unit,
+    onShareSingle: (SampleRecord) -> Unit,
+    onExportAll: () -> Unit,
+    onDeleteRecord: (Long) -> Unit,
+    onOpenRecord: (SampleRecord) -> Unit
+) {
+    val isConnected = uiState.connectionState == BleConnectionState.CONNECTED
+    val rec = uiState.recording
+    val isRecordingFlow = rec.stage != RecordingStage.IDLE
+
+    var countdownSec by remember { mutableIntStateOf(uiState.archer.recCountdownSec) }
+    var durationSec by remember { mutableIntStateOf(uiState.archer.recDurationSec) }
+
+    LaunchedEffect(uiState.archer.recCountdownSec, uiState.archer.recDurationSec) {
+        countdownSec = uiState.archer.recCountdownSec
+        durationSec = uiState.archer.recDurationSec
+    }
+
+    val posCount = records.count { it.isPositive }
+    val negCount = records.size - posCount
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "六轴样本采集",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+            OutlinedButton(
+                onClick = onExportAll,
+                enabled = records.isNotEmpty(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Share,
+                    contentDescription = "导出全部",
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("导出 ZIP (${records.size})")
+            }
+        }
+
+        // 录制参数与触发控制卡
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardDark),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (!isConnected) {
+                    Text(
+                        text = "未连接 HiArcher：请先在「实时计数」页连接蓝牙后再录制样本",
+                        color = AccentAmber,
+                        fontSize = 13.sp
+                    )
+                } else {
+                    Text(
+                        text = "已连接 · 支持点击下方按钮或按弓上按键三击触发（200Hz 六轴）",
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+
+                // 倒计时时长
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("准备倒计时", color = TextMuted, fontSize = 14.sp)
+                        Text("${countdownSec} 秒", color = AccentCyan, fontWeight = FontWeight.Bold)
+                    }
+                    Slider(
+                        value = countdownSec.toFloat(),
+                        onValueChange = { countdownSec = it.roundToInt() },
+                        onValueChangeFinished = {
+                            if (isConnected) onUpdateConfig(countdownSec, durationSec)
+                        },
+                        valueRange = 0f..15f,
+                        steps = 14,
+                        enabled = isConnected && !isRecordingFlow
+                    )
+                }
+
+                // 录制窗口时长
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("采集窗口时长", color = TextMuted, fontSize = 14.sp)
+                        Text("${durationSec} 秒 (${durationSec * 200} 帧)", color = AccentCyan, fontWeight = FontWeight.Bold)
+                    }
+                    Slider(
+                        value = durationSec.toFloat(),
+                        onValueChange = { durationSec = it.roundToInt() },
+                        onValueChangeFinished = {
+                            if (isConnected) onUpdateConfig(countdownSec, durationSec)
+                        },
+                        valueRange = 3f..15f,
+                        steps = 11,
+                        enabled = isConnected && !isRecordingFlow
+                    )
+                }
+
+                // 状态提示与进度条
+                if (isRecordingFlow || rec.message.isNotEmpty()) {
+                    val bannerColor = when (rec.stage) {
+                        RecordingStage.COUNTDOWN -> AccentAmber
+                        RecordingStage.RECORDING -> AccentRed
+                        RecordingStage.UPLOADING -> AccentCyan
+                        RecordingStage.IDLE -> AccentGreen
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = rec.message,
+                            color = bannerColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (rec.stage == RecordingStage.UPLOADING && rec.expectedFrames > 0) {
+                            val pct = (rec.receivedFrames.toFloat() / rec.expectedFrames).coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { pct },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = AccentCyan,
+                                trackColor = BgDark
+                            )
+                        } else if (rec.stage == RecordingStage.RECORDING) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = AccentRed,
+                                trackColor = BgDark
+                            )
+                        }
+                    }
+                }
+
+                // 主操作按钮
+                if (!isRecordingFlow) {
+                    Button(
+                        onClick = { onStartRecord(countdownSec, durationSec) },
+                        enabled = isConnected,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
+                    ) {
+                        Text(
+                            text = "录制样本（倒计时 ${countdownSec}s + 采集 ${durationSec}s）",
+                            color = BgDark,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onStopRecord,
+                        enabled = rec.stage != RecordingStage.UPLOADING,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = if (rec.stage == RecordingStage.UPLOADING) "正在回传数据，请勿断开..." else "取消本次录制",
+                            color = AccentRed,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        // 样本统计标题
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "已保存样本（正 $posCount / 负 $negCount）",
+                color = TextMuted,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "点击任意样本可看六轴曲线",
+                color = AccentCyan,
+                fontSize = 12.sp
+            )
+        }
+
+        // 已采集样本列表
+        if (records.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "暂无样本，建议采集 5~10 组正常撒放 + 3~5 组负样本",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(records, key = { it.id }) { item ->
+                    val badgeColor = if (item.isPositive) AccentGreen else AccentAmber
+                    val badgeText = if (item.isPositive) "正样本" else "负样本"
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CardDark),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenRecord(item) }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(badgeColor.copy(alpha = 0.2f))
+                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = badgeText,
+                                            color = badgeColor,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Text(
+                                        text = if (item.note.isNotEmpty()) item.note else "无备注",
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "${item.timeText}  |  峰值 ${String.format(Locale.US, "%.2f", item.peakG)}G  |  ${item.frameCount} 帧",
+                                    color = TextMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Row {
+                                IconButton(onClick = { onShareSingle(item) }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "分享 CSV",
+                                        tint = AccentCyan
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteRecord(item.id) }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "删除",
+                                        tint = TextMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SampleTagDialog(
+    sample: RecordedSampleData,
+    thresholdG: Float,
+    onInspectChart: () -> Unit,
+    onSave: (Boolean, String) -> Unit,
+    onDiscard: () -> Unit
+) {
+    var isPositive by remember { mutableStateOf(true) }
+    var note by remember { mutableStateOf("") }
+
+    val quickNotes = if (isPositive) {
+        listOf("正常满拉距", "轻拉/短拉距", "快速撒放", "正常射箭")
+    } else {
+        listOf("放弓上支架", "搭箭磕碰", "拉满收弓不放", "轻敲/拍弓把", "举弓晃动")
+    }
+
+    AlertDialog(
+        onDismissRequest = { /* 防止误点外部丢失辛苦录制的样本 */ },
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("样本接收完成", fontSize = 18.sp)
+                TextButton(onClick = onInspectChart) {
+                    Text("全屏看曲线 >", color = AccentCyan, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "收到 ${sample.frames.size}/${sample.expectedFrames} 帧 (${sample.sampleRateHz}Hz) · 窗口峰值 ${String.format(Locale.US, "%.2f", sample.peakG)}G",
+                    color = AccentCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+
+                // 内嵌实时缩略波形预览，点击即可全屏查看
+                MiniImpactPreviewChart(
+                    data = sample,
+                    thresholdG = thresholdG,
+                    modifier = Modifier.clickable { onInspectChart() }
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = isPositive,
+                        onClick = { isPositive = true },
+                        label = { Text("正样本 (真撒放)") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = !isPositive,
+                        onClick = { isPositive = false },
+                        label = { Text("负样本 (干扰)") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Text(
+                    text = if (isPositive) "快捷备注（点击填入）：" else "请选择或填写干扰类型：",
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    quickNotes.forEach { tag ->
+                        FilterChip(
+                            selected = note == tag,
+                            onClick = { note = tag },
+                            label = { Text(tag, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("备注（如具体动作、拉距或干扰说明）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(isPositive, note) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isPositive) AccentGreen else AccentAmber
+                )
+            ) {
+                Text("保存样本", color = BgDark, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDiscard) {
+                Text("丢弃", color = AccentRed)
+            }
+        }
+    )
 }
